@@ -639,7 +639,9 @@ class MangaFireSource(Source):
         exactly once (261101-r4c).
         """
         async with self._signer_lock:
-            if self._signer is None or self._signer is stale:
+            # ``retired`` (PR #384 review, round 2): a runtime a call left mid-flight
+            # is replaced on the SAME single-flight path as a 403 / stale rebuild.
+            if self._signer is None or self._signer is stale or self._signer.retired:
                 # Same host as the API → counts against its limiter.
                 raw = await ctx.get_bytes(f"{self.base_url}/", limited=True)
                 html = raw.decode("utf-8", "replace")
@@ -703,7 +705,9 @@ class MangaFireSource(Source):
         encrypting under its new key), so it takes the same recovery — rebuild ONCE,
         retry ONCE. The build comparison runs BEFORE the decode, so a decode error can
         no longer skip it and leave the stale runtime in place for the next call. A
-        decode failure on the FRESH runtime surfaces as ``decode``.
+        decode failure on the FRESH runtime surfaces as ``decode``. A runtime RETIRED
+        by an unsettled sign/decode (budget, engine timeout — round 2) is replaced
+        the same way: rebuild once, retry once.
         """
         signer = await self._get_signer(ctx)
         undecodable = False
@@ -732,7 +736,7 @@ class MangaFireSource(Source):
         try:
             return await _call(signer)
         except SourceError as exc:
-            if exc.status != 403 and not undecodable:
+            if exc.status != 403 and not undecodable and not signer.retired:
                 raise
         # ``stale=signer`` keeps the identity check: a concurrent caller's FRESH
         # runtime is reused, never dropped (261101-r4c).

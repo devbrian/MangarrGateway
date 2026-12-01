@@ -471,6 +471,91 @@ def test_run_async_gives_one_call_one_budget_across_its_drains(
     assert clock[0] <= mangafire_vrf._CALL_BUDGET_S + 1.0
 
 
+def _on_js_thread(fn: Callable[[], Any]) -> Any:
+    return mangafire_vrf._JS_THREAD.submit(fn).result()
+
+
+def test_a_timed_out_calls_late_result_never_reaches_the_next_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PR #384 review (round 2), on the REAL engine: a decode that blows its budget
+    leaves its continuation queued; the next call on the same context services it, and
+    its (later) settlement used to overwrite the shared result slot — a ``sign`` came
+    back with the abandoned decode's payload. Each call now owns its result."""
+    prot = _protection()
+    ctx = prot._ctx
+    stale = {"data": [{"id": "ABANDONED"}]}
+    body = encrypted_body(stale)
+    decode_fn = (
+        f"__mfDecodeFn({json.dumps(body.hex())}, 200, {json.dumps({'x-enc': '1'})})"
+    )
+    sign_fn = f"__mfSignFn({json.dumps('/titles')}, {json.dumps({'keyword': 'next'})})"
+
+    monkeypatch.setattr(mangafire_vrf, "_CALL_BUDGET_S", -1.0)  # spent at once
+    with pytest.raises(mangafire_vrf._UnsettledCall, match="time budget"):
+        _on_js_thread(lambda: mangafire_vrf._run_async(ctx, decode_fn))
+    monkeypatch.undo()
+
+    url = _on_js_thread(lambda: mangafire_vrf._run_async(ctx, sign_fn))
+
+    assert isinstance(url, str), url  # not the abandoned decode's payload
+    path, params, valid = parse_signed(url)
+    assert (path, params, valid) == ("/titles", {"keyword": "next"}, True)
+
+
+def test_an_unsettled_call_retires_the_runtime(monkeypatch: pytest.MonkeyPatch) -> None:
+    prot = _protection()
+    assert prot.retired is False
+    monkeypatch.setattr(mangafire_vrf, "_CALL_BUDGET_S", -1.0)
+    with pytest.raises(VrfSignerError):
+        prot.decode(200, {"x-enc": "1"}, encrypted_body({"data": []}))
+    monkeypatch.undo()
+
+    assert prot.retired is True
+    # Retired means retired: its leftover jobs are never serviced by a later call.
+    with pytest.raises(VrfSignerError, match="retired"):
+        prot.sign("/titles", {"keyword": "x"})
+    with pytest.raises(VrfSignerError, match="retired"):
+        prot.decode(200, {"x-enc": "1"}, encrypted_body({"data": []}))
+
+
+def test_a_rejected_promise_is_settled_and_does_not_retire_the_runtime() -> None:
+    # A tampered body REJECTS cleanly (the call settled) — nothing is left mid-flight.
+    prot = _protection()
+    body = bytearray(encrypted_body({"data": []}))
+    body[-1] ^= 0xFF
+    with pytest.raises(VrfSignerError):
+        prot.decode(200, {"x-enc": "1"}, bytes(body))
+    assert prot.retired is False
+    assert prot.decode(200, {"x-enc": "1"}, encrypted_body({"ok": 1})) == {"ok": 1}
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        InterruptedError("interrupted"),  # the per-call engine time limit
+        ValueError("bad bridge payload"),  # an exception inside a bridge round
+    ],
+)
+def test_pre_existing_mid_flight_failures_also_retire_the_runtime(
+    monkeypatch: pytest.MonkeyPatch, failure: Exception
+) -> None:
+    prot = _protection()
+    real = mangafire_vrf._drain_jobs
+    calls = {"n": 0}
+
+    def flaky(ctx: Any, deadline: float) -> None:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise failure
+        real(ctx, deadline)
+
+    monkeypatch.setattr(mangafire_vrf, "_drain_jobs", flaky)
+    with pytest.raises(VrfSignerError):
+        prot.sign("/titles", {"keyword": "x"})
+    assert prot.retired is True
+
+
 def test_missing_boot_key_leaves_url_unsigned_and_is_not_exposed() -> None:
     """The live failure shape: the chunk evaluates but silently skips signing (no key
     / no crypto) — the behaviour probe must catch it instead of shipping bare URLs."""
@@ -672,6 +757,54 @@ async def test_always_undecodable_is_decode_reason_after_one_rebuild() -> None:
     assert ei.value.reason == "decode"
     assert len(ctx.api_calls) == 2  # rebuild once, retry once — never a loop
     assert ctx.bootstrap_count() == 2
+
+
+@pytest.mark.asyncio
+async def test_retired_runtime_is_rebuilt_exactly_once_for_concurrent_callers() -> None:
+    """PR #384 review (round 2): retirement rides the SAME single-flight rebuild as a
+    403 — four callers that find the runtime retired trigger ONE rebuild."""
+    ctx = SignedApiCtx()
+    src = MangaFireSource()
+    await src._signed_get_json("/titles", {"keyword": "warm"}, ctx)  # type: ignore[arg-type]
+    assert src._signer is not None
+    retired = src._signer
+    retired.retired = True
+    results = await asyncio.gather(
+        *[
+            src._signed_get_json("/titles", {"keyword": str(i)}, ctx)  # type: ignore[arg-type]
+            for i in range(4)
+        ]
+    )
+    assert results == [{"data": []}] * 4
+    assert ctx.bootstrap_count() == 2
+    assert src._signer is not retired and src._signer.retired is False
+
+
+@pytest.mark.asyncio
+async def test_a_call_that_retires_the_runtime_recovers_on_a_fresh_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ctx = SignedApiCtx(lambda path, params: {"data": [], "q": params["keyword"]})
+    src = MangaFireSource()
+    await src._signed_get_json("/titles", {"keyword": "warm"}, ctx)  # type: ignore[arg-type]
+    real = mangafire_vrf._run_async
+    state = {"tripped": False}
+
+    def once_unsettled(js_ctx: Any, fn_js: str) -> Any:
+        if not state["tripped"]:
+            state["tripped"] = True
+            raise mangafire_vrf._UnsettledCall("signer call exceeded its time budget")
+        return real(js_ctx, fn_js)
+
+    monkeypatch.setattr(mangafire_vrf, "_run_async", once_unsettled)
+
+    body = await src._signed_get_json("/titles", {"keyword": "b"}, ctx)  # type: ignore[arg-type]
+
+    assert body == {"data": [], "q": "b"}  # this call's own params, on a fresh runtime
+    assert ctx.bootstrap_count() == 2
+    assert [c for c in ctx.api_calls if c[1].get("keyword") == "b"] == [
+        ("/titles", {"keyword": "b"})
+    ]
 
 
 @pytest.mark.asyncio
