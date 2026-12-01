@@ -18,7 +18,8 @@ SQLite via ``store.update`` BEFORE the in-memory projection is observed — the 
 holds the SAME mutable ``Job`` object, so each transition mutates the fields then writes
 SQLite, leaving the durable store as the source of truth if the process crashes.
 
-Blocking work (Pillow ``verify``, ``zipfile`` write, ``os.replace``) is offloaded via
+Blocking work (page validation — Pillow ``verify`` plus a per-format structural
+truncation check, 261130-wvy/#386 — ``zipfile`` write, ``os.replace``) is offloaded via
 ``asyncio.to_thread`` so it never stalls the event loop or ``GET /downloads`` polling
 (Pitfall 2). Image bytes are fetched under a per-job ``asyncio.Semaphore`` (D-31).
 
@@ -449,7 +450,9 @@ class JobEngine:
             # Content-Length matches the delivered bytes — e.g. a WebP whose RIFF
             # length field over-declares), so neither tenacity in get_bytes nor the
             # proxy-pool rotation in fetch_image_via_pool ever classifies it as a
-            # failure — only the payload-level Pillow check catches it. Re-fetching
+            # failure — only the payload-level check catches it (Pillow verify()
+            # plus, since 261130-wvy/#386, a per-format structural truncation
+            # check: verify() alone never noticed a JPEG cut short). Re-fetching
             # with a short linear backoff lets the httpx keep-alive pool / CDN edge
             # rotate, so a transient upstream truncation no longer deterministically
             # fails a whole multi-page job (observed live on mangadot). ``1`` ⇒

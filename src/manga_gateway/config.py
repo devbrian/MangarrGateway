@@ -81,8 +81,9 @@ class Settings(BaseSettings):
     # 260628-t5u: bounded re-fetch attempts when a fetched page body fails
     # is_valid_image. This is the payload-integrity-truncation case (HTTP-complete
     # body — Content-Length matches — so neither tenacity in get_bytes nor the
-    # proxy-pool rotation ever see a transport failure; only Pillow's verify()
-    # rejects the truncated frame). Mirrors image_proxy_max_attempts. ``1`` ⇒
+    # proxy-pool rotation ever see a transport failure; only is_valid_image —
+    # Pillow verify() plus a per-format structural truncation check, 261130-wvy /
+    # #386 — rejects the truncated frame). Mirrors image_proxy_max_attempts. ``1`` ⇒
     # historic single-attempt behavior (no re-fetch).
     image_fetch_validate_attempts: int = Field(default=3, ge=1)
     db_path: str = "gateway.db"  # RESEARCH Open Q2: aiosqlite job store path

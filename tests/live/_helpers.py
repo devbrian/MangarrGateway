@@ -4,9 +4,9 @@ Three helpers shared by every parametrized live-smoke module in this phase:
 
 * ``_poll_until_terminal`` — drive ``GET /downloads`` until a job reaches a
   ``(completed | failed)`` terminal status, logging every transition.
-* ``_assert_cbz_on_disk`` — sync-IO CBZ inspector (Pillow ``verify()`` per
-  entry, > 1024 bytes total) — must be called from an async test via
-  ``await asyncio.to_thread(...)`` (ASYNC ruff rule).
+* ``_assert_cbz_on_disk`` — sync-IO CBZ inspector (the shipped
+  ``is_valid_image`` guard per entry, > 1024 bytes total) — must be called
+  from an async test via ``await asyncio.to_thread(...)`` (ASYNC ruff rule).
 * ``live_client_for`` — ``@asynccontextmanager`` that boots a real app +
   lifespan, conditionally awaits ``solver.warm()`` per profile, and yields
   an authenticated ``httpx.AsyncClient``.
@@ -39,6 +39,7 @@ from schemathesis.specs.openapi.checks import response_schema_conformance
 from manga_gateway.app import create_app
 from manga_gateway.config import Settings
 from manga_gateway.framework.registry import SourceRegistry
+from manga_gateway.jobs.package import describe_non_image, is_valid_image
 from manga_gateway.sources import register_builtin_sources
 
 from .profiles._base import LiveSmokeProfile
@@ -160,8 +161,10 @@ def _assert_cbz_on_disk(cbz_path: Path) -> tuple[list[str], int]:
     """Sync-IO helper kept out of the async test body (ASYNC240).
 
     Returns ``(zip entry names, total bytes)`` for the test to log on success.
-    Pillow ``verify()`` mirrors the framework's ``is_valid_image`` guard:
-    truncated bytes / HTML error pages masquerading as images will raise.
+    Each entry goes through the framework's real ``is_valid_image`` guard
+    (Pillow ``verify()`` plus the per-format structural truncation check,
+    261130-wvy / #386) instead of a hand-copied ``verify()`` that would drift:
+    truncated bytes / HTML error pages masquerading as images fail the assert.
 
     Promoted verbatim from ``tests/live/test_comix_e2e_live.py:105-122``.
     """
@@ -174,7 +177,9 @@ def _assert_cbz_on_disk(cbz_path: Path) -> tuple[list[str], int]:
         assert names, f"CBZ has no entries: {cbz_path}"
         for name in names:
             data = zf.read(name)
-            Image.open(io.BytesIO(data)).verify()
+            assert is_valid_image(data), (
+                f"CBZ entry {name} failed is_valid_image: {describe_non_image(data)}"
+            )
     return names, size
 
 
