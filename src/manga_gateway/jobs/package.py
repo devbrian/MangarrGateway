@@ -9,10 +9,11 @@ never stalls (Pitfall 2). Do NOT add ``async``/event-loop calls here.
 Guarantees:
 
 * ``is_valid_image`` runs Pillow ``verify()`` plus a per-format structural
-  truncation check (JPEG EOI, PNG IEND, GIF block walk, WebP RIFF size, AVIF
-  ISO-BMFF box walk), with a full decode only for formats that have no cheap
-  check (261130-wvy, #386). It NEVER recompresses (PKG-04 originals) and rejects
-  HTML-error-page / cut-short bodies (Pitfall 6, T-03-03).
+  truncation check (JPEG EOI, PNG chunk walk to IEND, GIF block walk, WebP RIFF
+  size, AVIF ISO-BMFF box walk) that tolerates bytes after a complete image, with
+  a full decode only when no cheap check decides (261130-wvy, #386). It NEVER
+  recompresses (PKG-04 originals) and rejects HTML-error-page / cut-short bodies
+  (Pitfall 6, T-03-03).
 * ``write_cbz`` builds a ``ZIP_STORED`` archive (images are already compressed, so
   deflate is wasted CPU) in a staging temp, then ``os.replace`` publishes it
   atomically only on success (D-26); a failure mid-write removes the staging temp
@@ -44,6 +45,7 @@ import hashlib
 import io
 import os
 import shutil
+import struct
 import tarfile
 import tempfile
 import zipfile
@@ -96,39 +98,70 @@ def staging_temp_glob(job_id: str, *, output_format: str) -> str:
 # per-page re-fetch, and failed the whole job as "job failed: SyntaxError" (#386).
 # ``DecompressionBombError`` (a plain ``Exception``) escaped the same way for a
 # garbled header declaring > 2x MAX_IMAGE_PIXELS; the bomb guard itself is left
-# untouched — the page is simply rejected as invalid.
+# untouched — the page is simply rejected as invalid. ``IndexError`` /
+# ``struct.error`` are what Pillow's own parsers raise on a short PNG/GIF chunk
+# read (its decode loop catches exactly these as "truncated png/gif"); they
+# surface from open/verify when ``ImageFile.LOAD_TRUNCATED_IMAGES`` is on.
 _PILLOW_ERRORS = (
     UnidentifiedImageError,
     OSError,
     ValueError,
     SyntaxError,
+    IndexError,
+    struct.error,
     Image.DecompressionBombError,
 )
 
 _JPEG_EOI = b"\xff\xd9"
-# The complete 12-byte PNG IEND chunk: zero length, type, fixed CRC.
-_PNG_IEND = b"\x00\x00\x00\x00IEND\xaeB`\x82"
+_PNG_SIGNATURE_LEN = 8
 
-# A structural verdict: (True, None) complete, (False, reason) truncated,
-# (None, None) undetermined (the full-decode arbiter decides).
+# A structural verdict: ``(True, None)`` complete; ``(False, reason)`` truncated
+# (definitive); ``(None, reason | None)`` undetermined, so the full-decode arbiter
+# in :func:`is_valid_image` decides, and ``reason`` (when set) names why the cheap
+# check could not accept, for :func:`describe_non_image` once the arbiter rejects.
 _Verdict = tuple[bool | None, str | None]
 
 
 def _jpeg_verdict(content: bytes) -> _Verdict:
-    # Strict: no corpus JPEG carried bytes after its final EOI (0/502), so no
-    # trailing-padding tolerance (bench jpeg_trailing_tolerance=false). A future
-    # real-world trailer quirk is a one-line relaxation here.
+    """Fast path: a JPEG ending with EOI ``FFD9`` is complete.
+
+    Not ending with ``FFD9`` is NOT a rejection (261130-wvy follow-up): real JPEGs
+    can carry bytes after EOI (padding, appended metadata, encoder/CDN quirks) and
+    sources absent from the corpus may serve them. Such a page goes to the decode
+    arbiter, which rejects every truncated JPEG in the test matrix and accepts a
+    complete one whatever follows its EOI. A truncation cannot END on ``FFD9``
+    inside entropy-coded data (an ``FF`` there is always stuffed with ``00`` or is
+    an RST marker), so the fast path never accepts a cut-short scan.
+    """
     if content[-2:] == _JPEG_EOI:
         return True, None
-    return False, "jpeg missing end-of-image marker FFD9"
+    return None, "jpeg missing end-of-image marker FFD9"
 
 
 def _png_verdict(content: bytes) -> _Verdict:
-    # Every corpus PNG (110/110) ends with the exact IEND chunk. Full decode alone
-    # misses a cut inside IEND (zlib data is already complete), hence this rule.
-    if content.endswith(_PNG_IEND):
-        return True, None
-    return False, "png missing IEND chunk"
+    """Walk the chunks from the signature to a complete ``IEND`` chunk.
+
+    Whatever follows ``IEND`` is ignored (trailing bytes are not truncation);
+    data ending before a complete ``IEND`` is truncated. Decode is NOT a usable
+    fallback here: zlib data is complete before ``IEND``, so Pillow decodes a PNG
+    cut inside its trailer chunk. Each chunk advances the offset by at least its
+    12-byte frame (T-wvy-02).
+    """
+    n = len(content)
+    off = _PNG_SIGNATURE_LEN
+    while n - off >= 8:
+        length = int.from_bytes(content[off : off + 4], "big")
+        end = off + 12 + length  # 4 length + 4 type + data + 4 CRC
+        if end > n:
+            return (
+                False,
+                f"png chunk at offset {off} declares {end - off} bytes, "
+                f"only {n - off} remain",
+            )
+        if content[off + 4 : off + 8] == b"IEND":
+            return True, None
+        off = end
+    return False, f"png data ends at offset {n} before IEND chunk"
 
 
 def _gif_skip_sub_blocks(content: bytes, off: int) -> int | None:
@@ -145,7 +178,7 @@ def _gif_skip_sub_blocks(content: bytes, off: int) -> int | None:
 
 
 def _gif_verdict(content: bytes) -> _Verdict:
-    """Walk the GIF block stream to the 0x3B trailer.
+    """Walk the GIF block stream to the 0x3B trailer (bytes after it are ignored).
 
     A bare "ends with 0x3B" test is wrong: a cut inside LZW data ends in 0x3B about
     one time in 256. An unrecognised introducer is undetermined (decode arbiter),
@@ -186,37 +219,51 @@ def _webp_verdict(content: bytes) -> _Verdict:
     return False, f"webp RIFF declares {declared} bytes, got {len(content)}"
 
 
-def _avif_verdict(content: bytes) -> _Verdict:
-    """Walk the top-level ISO-BMFF boxes; the walk must end exactly at EOF.
-
-    Size 1 = 16-byte header with a u64 largesize; size 0 = box runs to EOF
-    (complete). Every box advances the offset by at least its 8-byte header
-    (T-wvy-02). Every corpus AVIF (83/83) sums exactly to its length.
-    """
+def _avif_box_walk(content: bytes) -> str | None:
+    """Walk the top-level ISO-BMFF boxes: ``None`` if they end exactly at EOF,
+    else a fixed-template reason. Size 1 = 16-byte header with a u64 largesize;
+    size 0 = box runs to EOF. Every box advances the offset by at least its 8-byte
+    header (T-wvy-02)."""
     n = len(content)
     off = 0
     while off < n:
         remain = n - off
         if remain < 8:
-            return False, f"avif box at offset {off} has an incomplete header"
+            return f"avif box at offset {off} has an incomplete header"
         size = int.from_bytes(content[off : off + 4], "big")
         header = 8
         if size == 1:
             if remain < 16:
-                return False, f"avif box at offset {off} has an incomplete header"
+                return f"avif box at offset {off} has an incomplete header"
             size = int.from_bytes(content[off + 8 : off + 16], "big")
             header = 16
         elif size == 0:
-            return True, None  # last box extends to end of file
+            return None  # last box extends to end of file
         if size < header:
-            return False, f"avif box at offset {off} declares invalid size {size}"
+            return f"avif box at offset {off} declares invalid size {size}"
         if size > remain:
             return (
-                False,
-                f"avif box at offset {off} declares {size} bytes, only {remain} remain",
+                f"avif box at offset {off} declares {size} bytes, only {remain} remain"
             )
         off += size
-    return True, None
+    return None
+
+
+def _avif_verdict(content: bytes) -> _Verdict:
+    """Fast path: top-level boxes summing exactly to the length are complete.
+
+    Otherwise undetermined, not rejected (261130-wvy follow-up): Pillow/libavif
+    accept an AVIF with trailing bytes after its last box (random bytes, text and
+    zero padding were all probed), so a strict "ends exactly at EOF" rule could
+    reject a page that worked before #386, and a box walk cannot tell trailing
+    junk from a truncated box. The decode arbiter decides instead: libavif
+    rejected every truncated AVIF in the bench matrix. Every corpus AVIF (83/83)
+    takes the fast path.
+    """
+    reason = _avif_box_walk(content)
+    if reason is None:
+        return True, None
+    return None, reason
 
 
 _STRUCTURE_CHECKS = {
@@ -228,30 +275,71 @@ _STRUCTURE_CHECKS = {
 }
 
 
-def _structure_verdict(
-    content: bytes, fmt: str | None
-) -> tuple[bool | None, str | None]:
+def _structure_verdict(content: bytes, fmt: str | None) -> _Verdict:
     """Cheap end-of-file truncation verdict for ``content`` (261130-wvy, #386).
 
     ``fmt`` is a Pillow format name. Returns ``(True, None)`` when the bytes are
-    structurally complete, ``(False, reason)`` when they are truncated, and
-    ``(None, None)`` when no cheap check applies (the full-decode arbiter in
-    :func:`is_valid_image` decides). ``reason`` is a fixed template (format name,
-    offsets, counts): no page bytes, so it is safe in the wire-visible job message.
+    structurally complete, ``(False, reason)`` when they are definitely truncated,
+    and ``(None, reason | None)`` when the cheap check cannot decide (no check for
+    the format, or a JPEG/AVIF that does not end where its fast path expects): the
+    full-decode arbiter in :func:`is_valid_image` then decides. ``reason`` is a
+    fixed template (format name, offsets, counts): no page bytes, so it is safe in
+    the wire-visible job message.
 
     Pure slicing and ``int.from_bytes`` with bounds checks: it never raises and
-    never modifies the bytes (PKG-04).
+    never modifies the bytes (PKG-04). No rule rejects bytes AFTER a complete
+    image (never reject a real page): only data ending before the image does is
+    truncation.
 
     The 261130-wvy bench chose these checks over decoding every page: full decode
     added p95 21.8 ms/page and 3.8 s over the 200 largest real pages (budget 5 ms /
     1 s) and a worst-case 488 MiB of concurrent decoded pixels (budget 256 MiB),
     while the structural checks caught every truncation in the matrix at under
-    0.001 ms/page with zero rejections across 1671 real pages.
+    0.001 ms/page with zero rejections across 1671 real pages. Only a page that
+    misses a fast path (none in the corpus) pays for a decode.
     """
     check = _STRUCTURE_CHECKS.get(fmt or "")
     if check is None:
         return None, None
     return check(content)
+
+
+class _EofWatchingStream(io.BytesIO):
+    """A ``BytesIO`` that records a read hitting end-of-data (261130-wvy).
+
+    Pillow's decode loop raises on a premature EOF only while the process-global
+    ``ImageFile.LOAD_TRUNCATED_IMAGES`` is false; when it is true Pillow silently
+    pads the missing data (JPEG even injects a fake EOI). Any module could flip
+    that global, so the decode arbiter does not rely on it: a decode that needed
+    more bytes than the page has is a truncation whatever the flag says. A
+    complete image never asks for data past its end (the decoder stops at its own
+    end marker), so trailing bytes do not trip this.
+    """
+
+    hit_eof = False
+
+    def read(self, size: int | None = -1, /) -> bytes:
+        data = super().read(size)
+        if not data and size != 0:
+            self.hit_eof = True
+        return data
+
+
+def _decodes_completely(content: bytes) -> bool:
+    """Full decode from a FRESH open (``verify()`` leaves an image unusable).
+
+    True only if the decode completes without error AND never read past the end
+    of the data, so the verdict holds whatever ``ImageFile.LOAD_TRUNCATED_IMAGES``
+    is set to. Pillow's ``MAX_IMAGE_PIXELS`` bomb guard still applies.
+    """
+    stream = _EofWatchingStream(content)
+    try:
+        with Image.open(stream) as fresh:
+            stream.hit_eof = False  # only reads made by the decode count
+            fresh.load()
+    except _PILLOW_ERRORS:
+        return False
+    return not stream.hit_eof
 
 
 def is_valid_image(content: bytes) -> bool:
@@ -263,12 +351,14 @@ def is_valid_image(content: bytes) -> bool:
        HTML error body, garbage, or empty bytes) — Pitfall 6 / T-03-03.
     2. ``verify()`` never touches pixel data, so a page cut short still passes it.
        A per-format structural truncation check (:func:`_structure_verdict`) then
-       decides; for a format with no cheap check, a fresh full decode arbitrates.
+       decides; when it cannot (a format with no cheap check, or a JPEG/AVIF that
+       misses its fast path, e.g. bytes after the image), a full decode arbitrates.
 
     The original bytes are written into the CBZ unchanged: this function never
-    transcodes or modifies them (PKG-04), and never sets
-    ``ImageFile.LOAD_TRUNCATED_IMAGES``. Synchronous by design: the engine calls it
-    via ``asyncio.to_thread``.
+    transcodes or modifies them (PKG-04). It never sets
+    ``ImageFile.LOAD_TRUNCATED_IMAGES`` and does not depend on it
+    (:class:`_EofWatchingStream`). Synchronous by design: the engine calls it via
+    ``asyncio.to_thread``.
     """
     if not content:
         return False
@@ -283,14 +373,8 @@ def is_valid_image(content: bytes) -> bool:
     verdict, _reason = _structure_verdict(content, fmt)
     if verdict is not None:
         return verdict
-    # No cheap check for this format: a full decode arbitrates. ``verify()`` leaves
-    # the image unusable, so decode from a FRESH open.
-    try:
-        with Image.open(io.BytesIO(content)) as fresh:
-            fresh.load()
-    except _PILLOW_ERRORS:
-        return False
-    return True
+    # The cheap check could not decide: a full decode arbitrates.
+    return _decodes_completely(content)
 
 
 def page_sha256(content: bytes) -> str:
@@ -375,8 +459,11 @@ def describe_non_image(content: bytes, *, head_len: int = _SNIFF_HEAD_LEN) -> st
     # cut-short page apart from an error body. Placed before ``head=`` so the
     # quoted preview stays the last field.
     truncated = ""
+    # A JPEG/AVIF that missed its fast path carries a reason with verdict ``None``;
+    # this function only describes bytes that already FAILED is_valid_image, so
+    # the decode arbiter has confirmed that reason by the time it is shown.
     verdict, reason = _structure_verdict(content, _magic_format(content))
-    if verdict is False and reason:
+    if verdict is not True and reason:
         truncated = f", truncated={reason}"
     return f'{n} bytes, sniff={kind}{truncated}, head="{preview}{suffix}"'
 

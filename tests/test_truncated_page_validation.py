@@ -28,7 +28,7 @@ import zipfile
 from typing import TYPE_CHECKING, Any
 
 import pytest
-from PIL import Image
+from PIL import Image, ImageFile
 
 from manga_gateway.jobs.model import JobStatus
 from manga_gateway.jobs.package import (
@@ -79,10 +79,30 @@ def _gif_animated() -> bytes:
     )
 
 
+def _jpeg_with_thumbnail() -> tuple[bytes, int]:
+    """A JPEG whose APP1 segment embeds a complete thumbnail JPEG (its own FFD9).
+
+    Returns ``(jpeg, end)`` where ``end`` is the offset just past the thumbnail's
+    EOI, so a cut there (or a few bytes after it) leaves an FFD9 at or near the end
+    of truncated data.
+    """
+    thumb = _encode(_noise(2).resize((12, 40)), format="JPEG", quality=70)
+    exif = Image.Exif()
+    exif[0x010F] = "261130-wvy"
+    payload = b"Exif\x00\x00" + exif.tobytes() + thumb
+    segment = b"\xff\xe1" + (len(payload) + 2).to_bytes(2, "big") + payload
+    base = _encode(_noise(), format="JPEG", quality=85)
+    jpeg = base[:2] + segment + base[2:]
+    return jpeg, 2 + len(segment)
+
+
+_JPEG_THUMB, _JPEG_THUMB_EOI_END = _jpeg_with_thumbnail()
+
 _FIXTURES: dict[str, bytes] = {
     "jpeg-baseline": _encode(_noise(), format="JPEG", quality=85),
     "jpeg-progressive": _encode(_noise(), format="JPEG", quality=85, progressive=True),
     "jpeg-exif": _jpeg_exif(),
+    "jpeg-thumbnail": _JPEG_THUMB,
     "png": _encode(_noise(), format="PNG"),
     "gif-static": _encode(_noise().convert("P"), format="GIF"),
     "gif-animated": _gif_animated(),
@@ -114,6 +134,82 @@ def test_every_cut_is_rejected_without_raising(name: str) -> None:
     data = _FIXTURES[name]
     accepted = [n for n in _cuts(len(data)) if is_valid_image(data[:n])]
     assert accepted == [], f"{name}: truncated lengths accepted {accepted}"
+
+
+@pytest.mark.parametrize("name", _ALL_FIXTURES)
+def test_every_cut_is_rejected_even_if_truncated_images_flag_is_on(
+    name: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The validator must not depend on the process-global Pillow flag
+    ``ImageFile.LOAD_TRUNCATED_IMAGES``: another module could flip it, and then
+    Pillow pads missing data instead of raising (261130-wvy follow-up)."""
+    monkeypatch.setattr(ImageFile, "LOAD_TRUNCATED_IMAGES", True)
+    data = _FIXTURES[name]
+    assert is_valid_image(data) is True
+    accepted = [n for n in _cuts(len(data)) if is_valid_image(data[:n])]
+    assert accepted == [], f"{name}: truncated lengths accepted {accepted}"
+    for trailer_name, trailer in _TRAILERS.items():
+        assert is_valid_image(data + trailer) is True, trailer_name
+
+
+def test_truncated_images_flag_is_off_after_importing_the_app() -> None:
+    """Nothing the gateway imports turns Pillow's truncated-image tolerance on."""
+    from manga_gateway.app import create_app
+    from manga_gateway.framework.registry import SourceRegistry
+    from manga_gateway.sources import register_builtin_sources
+
+    register_builtin_sources(SourceRegistry())
+    assert callable(create_app)
+    assert ImageFile.LOAD_TRUNCATED_IMAGES is False
+
+
+# Bytes after a complete image (padding, appended metadata, encoder/CDN quirks):
+# Pillow accepts every one of these for every format, so the validator must too.
+_TRAILERS: dict[str, bytes] = {
+    "zeros16": b"\x00" * 16,
+    "ff16": b"\xff" * 16,
+    "random64": random.Random(3861).randbytes(64),
+    "text": b"\nappended-metadata=1\n",
+    "appended-jpeg": _encode(_noise(3).resize((8, 8)), format="JPEG"),
+    "one-byte": b"\x0a",
+}
+
+
+@pytest.mark.parametrize("trailer", list(_TRAILERS))
+@pytest.mark.parametrize("name", _ALL_FIXTURES)
+def test_trailing_bytes_after_a_complete_image_pass(name: str, trailer: str) -> None:
+    """Never reject a real page: bytes after the end marker are not truncation."""
+    assert is_valid_image(_FIXTURES[name] + _TRAILERS[trailer]) is True
+
+
+def test_jpeg_cut_leaving_a_thumbnail_ffd9_at_or_near_the_end_is_rejected() -> None:
+    end = _JPEG_THUMB_EOI_END
+    assert _JPEG_THUMB[end - 2 : end] == b"\xff\xd9"
+    for k in range(17):
+        assert is_valid_image(_JPEG_THUMB[: end + k]) is False, k
+
+
+def test_png_cut_at_every_chunk_boundary_before_iend_is_rejected() -> None:
+    png = _FIXTURES["png"]
+    off, boundaries = 8, []
+    while png[off + 4 : off + 8] != b"IEND":
+        off += 12 + int.from_bytes(png[off : off + 4], "big")
+        boundaries.append(off)
+    assert boundaries
+    for cut in boundaries:
+        assert is_valid_image(png[:cut]) is False, cut
+        assert is_valid_image(png[:cut] + b"\x00" * 3) is False, cut
+
+
+def test_avif_cut_at_and_just_after_every_top_level_box_boundary_is_rejected() -> None:
+    avif = _FIXTURES["avif"]
+    off, boundaries = 0, []
+    while off < len(avif):
+        off += int.from_bytes(avif[off : off + 4], "big")
+        boundaries.append(off)
+    for boundary in boundaries[:-1]:
+        for k in range(9):
+            assert is_valid_image(avif[: boundary + k]) is False, (boundary, k)
 
 
 def test_png_mid_chunk_cut_syntax_error_is_caught() -> None:
@@ -168,8 +264,10 @@ def test_avif_box_walk_size_zero_and_largesize() -> None:
     assert _structure_verdict(to_eof, "AVIF") == (True, None)
     large = ftyp + (1).to_bytes(4, "big") + b"mdat" + (16 + 40).to_bytes(8, "big")
     assert _structure_verdict(large + b"x" * 40, "AVIF") == (True, None)
+    # A box walk that misses EOF is undetermined (decode arbiter), not rejected:
+    # it cannot tell a truncated box from trailing bytes (261130-wvy follow-up).
     verdict, reason = _structure_verdict(large + b"x" * 39, "AVIF")
-    assert verdict is False
+    assert verdict is None
     assert reason is not None and "declares 56 bytes" in reason
 
 

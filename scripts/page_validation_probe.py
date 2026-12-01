@@ -25,6 +25,8 @@ Subcommands
     Runs the SHIPPED ``manga_gateway.jobs.package.is_valid_image`` over every page
     of every CBZ under each ROOT. Exit 0: zero rejections and the added cost over
     verify-only is within BUDGET. Exit 1: any rejection. Exit 2: budget overrun.
+    ``--trailer N`` appends N bytes after every page to prove bytes after a
+    complete image are never rejected (the budget is reported, not gated, then).
 
 Run with ``uv run python -I scripts/page_validation_probe.py ...`` so the
 interpreter never imports modules from the cwd or the script directory. Corpus
@@ -664,7 +666,12 @@ def cmd_check(args: argparse.Namespace) -> int:
     per_archive: dict[str, int] = {}
     rejections: list[dict[str, Any]] = []
     rows: list[tuple[int, float, float]] = []  # (pixels, verify_ms, shipped_ms)
-    for page, data in iter_pages(args.roots):
+    trailer = random.Random(3861).randbytes(args.trailer) if args.trailer else b""
+    added_by_format: dict[str, list[float]] = {}
+    for page, original in iter_pages(args.roots):
+        # --trailer N: append N bytes after each complete page (stress test for the
+        # "never reject a real page" rule; forces the JPEG/AVIF decode fallback).
+        data = original + trailer
         per_format[page.fmt] = per_format.get(page.fmt, 0) + 1
         key = f"{Path(page.root).name}/{page.archive}"
         per_archive[key] = per_archive.get(key, 0) + 1
@@ -681,6 +688,7 @@ def cmd_check(args: argparse.Namespace) -> int:
         v = time_min(partial(check_v, data))
         s = time_min(partial(is_valid_image, data))
         rows.append((page.pixels, v, s))
+        added_by_format.setdefault(page.fmt, []).append(s - v)
 
     total = sum(per_format.values())
     print(f"pages={total} archives={len(per_archive)}")
@@ -699,7 +707,12 @@ def cmd_check(args: argparse.Namespace) -> int:
         f"(verify-only {sum(r[1] for r in largest):.2f} ms, shipped "
         f"{sum(r[2] for r in largest):.2f} ms)"
     )
-    print(f"rejections={len(rejections)}")
+    for fmt, values in sorted(added_by_format.items()):
+        print(
+            f"  {fmt:5} added p95={pct(values, 0.95):.4f} max={max(values):.4f} "
+            f"total={sum(values):.1f} ms over {len(values)} pages"
+        )
+    print(f"rejections={len(rejections)} (trailer={args.trailer} bytes)")
     for rej in rejections:
         print(f"  REJECT {rej['format']} {rej['archive']}:{rej['entry']}")
         print(f"         {rej['describe']}")
@@ -709,7 +722,9 @@ def cmd_check(args: argparse.Namespace) -> int:
         return 1
     if rejections:
         return 1
-    if p95 > BUDGET_P95_MS or added_total > BUDGET_TOTAL_MS:
+    # The BUDGET applies to pages as served; --trailer is a tolerance stress test
+    # whose decode-fallback cost is reported, not gated.
+    if not args.trailer and (p95 > BUDGET_P95_MS or added_total > BUDGET_TOTAL_MS):
         print(
             f"BUDGET OVERRUN: p95 {p95:.3f} > {BUDGET_P95_MS} or total "
             f"{added_total:.1f} > {BUDGET_TOTAL_MS}",
@@ -728,6 +743,12 @@ def main(argv: list[str] | None = None) -> int:
     b.set_defaults(func=cmd_bench)
     c = sub.add_parser("check", help="run the shipped is_valid_image over a corpus")
     c.add_argument("roots", nargs="+", help="corpus roots (searched for **/*.cbz)")
+    c.add_argument(
+        "--trailer",
+        type=int,
+        default=0,
+        help="append N deterministic random bytes to every page (tolerance test)",
+    )
     c.set_defaults(func=cmd_check)
     args = ap.parse_args(argv)
     result: int = args.func(args)
