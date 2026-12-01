@@ -317,3 +317,49 @@ async def test_image_bucket_waits_roll_up_under_their_own_op() -> None:
     ops = {row["op"] for row in store.rollups()}
     assert "acquire:image" in ops
     assert "acquire" in ops
+
+
+# ───── (g) 261201-ej5: acquire_image_slots — non-``_send`` image fetches ─────
+#
+# A source whose images are fetched outside ``_send`` (a WebView batch) debits the
+# SAME image bucket through this method, one token per URL.
+
+
+@pytest.mark.asyncio
+async def test_acquire_image_slots_is_a_noop_without_an_image_limit() -> None:
+    ctx = _ctx(rate_limit_per_minute=1)
+    await asyncio.wait_for(ctx.acquire_image_slots(10_000), 0.1)
+    # Never falls back onto the search/API limiter.
+    assert ctx._limiter.has_capacity() is True
+
+
+@pytest.mark.asyncio
+async def test_acquire_image_slots_debits_one_token_per_slot() -> None:
+    ctx = _ctx(image_rate_limit_per_second=8)
+    assert ctx._image_limiter is not None
+    await asyncio.wait_for(ctx.acquire_image_slots(7), 0.1)
+    assert ctx._image_limiter.has_capacity(1) is True
+    assert ctx._image_limiter.has_capacity(2) is False
+    await ctx.acquire_image_slots(1)
+    # The bucket is shared with the httpx leg: a ``bucket="image"`` GET now blocks.
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(
+            ctx.get_bytes_plain_with_headers(_IMG, bucket="image"), 0.05
+        )
+
+
+@pytest.mark.asyncio
+async def test_acquire_image_slots_handles_n_over_max_rate_and_records_wait() -> None:
+    """n > max_rate must not raise (``AsyncLimiter.acquire(amount)`` would)."""
+    store = InMemoryStore(slow_factor=3.0)
+    set_collector(Collector(store))
+    try:
+        ctx = _ctx(image_rate_limit_per_second=50)
+        loop = asyncio.get_running_loop()
+        start = loop.time()
+        await ctx.acquire_image_slots(60)  # 50 burst + 10 more at 50/s ≈ 0.2 s
+        elapsed = loop.time() - start
+    finally:
+        set_collector(None)
+    assert 0.15 <= elapsed < 1.0
+    assert "acquire:image" in {row["op"] for row in store.rollups()}

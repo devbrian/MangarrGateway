@@ -391,7 +391,7 @@ class MangaBallSource(Source):
     # — ~120 req / 10 s per IP, a hard throttle with flat latency up to the limit.
     # 8/s is 80% of the highest clean rate; worst 10 s window = 8 burst + 80 = 88.
     # Incident: 39 jobs 429'd during a ~270-chapter redownload (unbounded before).
-    # The WebView-zone images are batched by the sidecar and are NOT covered.
+    # The WebView-zone images debit the same bucket per URL (``_webview_fetch``).
     image_rate_limit_per_second = 8
     # Cloudflare ESCALATION (debug mangaball-cloudflare-csrf-243, 2026-06-15):
     # MangaBall enabled a SITE-WIDE managed challenge (``cf-mitigated: challenge``),
@@ -763,8 +763,9 @@ class MangaBallSource(Source):
         v2 API exposes no page count, so new records carry ``None`` and the guard
         degrades to a no-op; it still runs whenever a count is known.
 
-        Challenged-zone pages are fetched in ONE WebView batch here and stashed for
-        :meth:`fetch_image` (261003-mangaball-webview-images).
+        Challenged-zone pages are prefetched through the WebView here (paced on the
+        image bucket, 261201-ej5) and stashed for :meth:`fetch_image`
+        (261003-mangaball-webview-images).
         """
         urls = await self._manifest_for_translation(chapter_id, ctx.expected_pages, ctx)
         zone = [u for u in urls if _is_webview_image_url(u)]
@@ -786,10 +787,25 @@ class MangaBallSource(Source):
                 "source_unavailable",
                 "mangaball challenged-zone images need the android solver",
             )
+        # 261201-ej5: the challenged zone enforces the same ~120 req / 10 s per-IP
+        # throttle as the httpx zone (2026-12-01: an unpaced 141-page call got
+        # 120/141; chunks of 8 at 1 s spacing got 141/141 twice). So the WebView leg
+        # debits the SAME image bucket, one token per URL, and sends chunks no larger
+        # than the declared rate so a chunk can never itself exceed the bucket.
+        # Nothing is stashed until every chunk returned, so a mid-way failure
+        # strands no pages.
+        size = self.image_rate_limit_per_second or len(urls)
+        out: list[bytes | None] = []
         try:
-            return list(
-                await solver.fetch_images_in_webview(self.key, _WEBVIEW_PAGE_URL, urls)
-            )
+            for i in range(0, len(urls), size):
+                chunk = urls[i : i + size]
+                await ctx.acquire_image_slots(len(chunk))
+                out.extend(
+                    await solver.fetch_images_in_webview(
+                        self.key, _WEBVIEW_PAGE_URL, chunk
+                    )
+                )
+            return out
         except (httpx.HTTPError, RuntimeError) as exc:
             raise SourceError(
                 "source_unavailable",
@@ -849,7 +865,7 @@ class MangaBallSource(Source):
         reader's ``Referer: https://mangaball.com/`` is required —
         ``get_bytes_plain_with_headers`` carries it (comix precedent). No decrypt;
         the response headers are discarded. Bounded by the per-job semaphore and
-        (httpx leg only) the source's image bucket — 8/s shared by all jobs,
+        the source's image bucket (both zones) — 8/s shared by all jobs,
         261201-ej5 — but NEVER by the per-source API limiter.
 
         Challenged-zone URLs (261003-mangaball-webview-images) are served from the

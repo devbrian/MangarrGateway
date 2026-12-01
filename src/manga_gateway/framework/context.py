@@ -1018,6 +1018,28 @@ class SourceContext:
 
         return await self._retrying()(_attempt)
 
+    async def acquire_image_slots(self, n: int) -> None:
+        """Take ``n`` tokens from the source's image limiter (261201-ej5).
+
+        For image fetches that do NOT ride ``_send`` (e.g. a batch fetched inside the
+        solver WebView) but hit the same per-IP upstream throttle: the source debits
+        one token per URL before sending. A no-op when the source declared no
+        ``image_rate_limit_per_second``. The wait is recorded as ``acquire:image``.
+
+        Tokens are taken ONE at a time: ``AsyncLimiter.acquire(amount)`` raises when
+        ``amount > max_rate``, and its waiter heap is ordered by amount, so a
+        multi-token waiter would starve behind concurrent single-image acquires.
+        """
+        limiter = self._image_limiter
+        if limiter is None or n <= 0:
+            return
+        wait_start = time.perf_counter()
+        for _ in range(n):
+            await limiter.acquire()
+        self._emit_limiter_wait(
+            (time.perf_counter() - wait_start) * 1000.0, "acquire:image"
+        )
+
     async def fetch_image_via_pool(
         self, fetch: Callable[[], Awaitable[bytes]]
     ) -> bytes:

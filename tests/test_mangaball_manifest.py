@@ -348,6 +348,9 @@ class _WebviewCtx(_FakeCtxForManifest):
         if solver is not None:
             self._solver = solver
         self.fetched: list[tuple[str, dict[str, str] | None, str]] = []
+        self.slots: list[int] = []
+        # (kind, tokens, solver calls made BEFORE this acquire)
+        self.events: list[tuple[str, int, int]] = []
 
     async def get_bytes_plain_with_headers(
         self,
@@ -358,6 +361,12 @@ class _WebviewCtx(_FakeCtxForManifest):
     ) -> tuple[bytes, httpx.Headers]:
         self.fetched.append((url, extra_headers, bucket))
         return b"HTTPX", httpx.Headers()
+
+    async def acquire_image_slots(self, n: int) -> None:
+        # 261201-ej5: record the debit in line with the solver calls (shared log).
+        self.slots.append(n)
+        calls = getattr(getattr(self, "_solver", None), "calls", None)
+        self.events.append(("acquire", n, len(calls) if calls is not None else 0))
 
 
 _MIXED = [_page_url(_ZONE1, 1), _page_url(_ZONE2, 2), _page_url(_ZONE1, 3)]
@@ -436,3 +445,97 @@ async def test_zone1_solver_missing_or_failing_is_source_unavailable(
     with pytest.raises(SourceError):
         await MangaBallSource().fetch_image(url, ctx)  # type: ignore[arg-type]
     assert ctx.fetched == []
+
+
+# ───────── 261201-ej5: WebView fetches are paced on the image bucket ─────────
+
+
+@pytest.mark.asyncio
+async def test_webview_prefetch_is_chunked_at_the_image_rate_one_token_per_url() -> (
+    None
+):
+    """A 19-page zone-1 chapter → chunks of 8/8/3, in order, tokens before each."""
+    urls = [_page_url(_ZONE1, n) for n in range(1, 20)]
+    data: dict[str, bytes | None] = {u: f"P{i}".encode() for i, u in enumerate(urls)}
+    data[urls[9]] = None  # a failed URL stays aligned and is not stashed
+    solver = _FakeWebviewSolver(data)
+    ctx = _WebviewCtx(_detail(urls), solver)
+    src = MangaBallSource()
+    rate = MangaBallSource.image_rate_limit_per_second
+    assert rate == 8
+
+    assert await src.fetch_manifest("a" * 24, ctx) == urls  # type: ignore[arg-type]
+
+    sent = [c[2] for c in solver.calls]
+    assert sent == [urls[0:8], urls[8:16], urls[16:19]]
+    assert all(c[:2] == ("mangaball", _WEBVIEW_PAGE) for c in solver.calls)
+    # One token per URL, acquired BEFORE the chunk it pays for.
+    assert ctx.events == [("acquire", 8, 0), ("acquire", 8, 1), ("acquire", 3, 2)]
+    assert sum(ctx.slots) == len(urls)
+    # Results stay aligned with the input URLs across chunk boundaries.
+    for i, url in enumerate(urls):
+        if i == 9:
+            assert url not in mangaball._webview_image_stash
+        else:
+            assert mangaball._webview_image_stash[url] == f"P{i}".encode()
+
+
+@pytest.mark.asyncio
+async def test_webview_single_url_refetch_debits_one_token() -> None:
+    url = _page_url(_ZONE1, 1)
+    solver = _FakeWebviewSolver({url: b"P1"})
+    ctx = _WebviewCtx(_detail([url]), solver)
+    # Stash miss → one single-URL WebView refetch, one token.
+    assert await MangaBallSource().fetch_image(url, ctx) == b"P1"  # type: ignore[arg-type]
+    assert ctx.slots == [1]
+    assert solver.calls == [("mangaball", _WEBVIEW_PAGE, [url])]
+
+
+@pytest.mark.asyncio
+async def test_webview_chunk_failure_partway_strands_nothing_in_the_stash() -> None:
+    urls = [_page_url(_ZONE1, n) for n in range(1, 12)]
+
+    class _FailsSecondCall(_FakeWebviewSolver):
+        async def fetch_images_in_webview(
+            self,
+            source_key: str,
+            page_url: str,
+            urls: list[str],
+            *,
+            timeout: float | None = None,  # noqa: ASYNC109 — mirrors the router kwarg
+        ) -> list[bytes | None]:
+            if self.calls:
+                self.error = RuntimeError("lane dropped")
+            return await super().fetch_images_in_webview(source_key, page_url, urls)
+
+    solver = _FailsSecondCall({u: b"P" for u in urls})
+    ctx = _WebviewCtx(_detail(urls), solver)
+    with pytest.raises(SourceError) as excinfo:
+        await MangaBallSource().fetch_manifest("a" * 24, ctx)  # type: ignore[arg-type]
+    assert excinfo.value.code == "source_unavailable"
+    assert len(solver.calls) == 2
+    assert len(mangaball._webview_image_stash) == 0
+
+
+@pytest.mark.asyncio
+async def test_webview_fetch_debits_the_real_shared_image_limiter() -> None:
+    """End to end on a real ``SourceContext``: 8 URLs drain the 8/s bucket."""
+    from manga_gateway.framework.context import SourceContext
+    from manga_gateway.framework.ratelimit import RateLimiter
+    from manga_gateway.framework.session import SessionManager
+
+    urls = [_page_url(_ZONE1, n) for n in range(1, 9)]
+    solver = _FakeWebviewSolver({u: b"P" for u in urls})
+    src = MangaBallSource()
+    ctx = SourceContext(
+        source_key=src.key,
+        rate_limit_per_minute=600,
+        session=SessionManager(object()),  # type: ignore[arg-type]
+        ratelimiter=RateLimiter(),
+        handle_store=HandleStore(),
+        solver=solver,  # type: ignore[arg-type]
+        image_rate_limit_per_second=src.image_rate_limit_per_second,
+    )
+    assert ctx._image_limiter is not None
+    assert await src._webview_fetch(ctx, urls) == [b"P"] * 8
+    assert ctx._image_limiter.has_capacity() is False
