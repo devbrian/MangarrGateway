@@ -11,10 +11,14 @@ Two-axis classification (recon 2026-06-09, see the quick-task RECON write-up):
 
 * **Axis A (prep/antibot) = mangaball** — ``antibot = "cloudflare"`` +
   ``cloudflare_challenge_url = "https://kagane.moe/"`` with
-  ``cloudflare_challenge_optional = True``: from the deploy egress the kagane.moe API
-  answers 200 with no challenge (261101-plw), so clearance is ON-DEMAND — attached if
-  held, solved only on a real challenge. NO browser-DOM read: the API is clean JSON over
-  httpx and the integrity token is a normal server route.
+  ``cloudflare_challenge_optional = True``: clearance is ON-DEMAND — attached if held,
+  solved only on a real challenge. On 2026-11-01 (261101-plw) the kagane.moe API
+  answered the deploy egress with no challenge; since ~2026-11-24 it CF-challenges it
+  (``cf-mitigated: challenge``), so in practice the first call after a restart 403s,
+  the android sidecar mints, and the held clearance rides every later call
+  (kagane-clearance-rejected). NO browser-DOM read: the API is clean JSON over httpx
+  with a sidecar-minted cf_clearance + its UA, and the integrity token is a normal
+  server route.
 * **Axis B (search topology) = atsumaru** — title→chapter fan-out: ``search/series``
   returns TITLES; the COMPLETE chapter list is a separate per-series cursor-paginated
   ``GET /api/v2/series/{id}/books`` feed (261101-plw). ``recent`` is a title-only feed
@@ -52,9 +56,12 @@ the form-encoded ``ctx.post_json`` supports. They ride the additive
 ``ctx.post_json_body(url, *, body, params, headers)`` seam (added with this source);
 the source still adds ZERO networking glue.
 
-Anti-bot caveat: CF clearance is on-demand (261101-plw) — if kagane.moe starts
-challenging again, the reactive D-35 solve routes to the android WebView sidecar
-(``solver_engine = "android"``), whose ``SOLVER_ALLOWED_HOSTS`` must carry kagane.moe.
+Anti-bot caveat: CF clearance is on-demand (261101-plw) — the reactive D-35 solve
+routes to the android WebView sidecar (``solver_engine = "android"``), whose
+``SOLVER_ALLOWED_HOSTS`` must carry kagane.moe. kagane.moe binds cf_clearance to the
+User-Agent the challenge ran under; the sidecar must render the challenge under the
+same persona UA it returns (kagane-clearance-rejected — a raw-UA challenge yields a
+cookie the gateway's replay 403s on every request).
 """
 
 from __future__ import annotations
@@ -213,11 +220,13 @@ class KaganeSource(Source):
     # ``mangadot-cf-linux-fingerprint``); the real Android WebView
     # clears it. This one-line attr is the only per-source code the engine switch needs.
     solver_engine = "android"
-    # On-demand clearance (261101-plw): from the deploy egress the kagane.moe API
-    # answers 200 with no challenge (verified 2026-11-01), so clearance is LAZY —
-    # held clearance is attached if present and a real solve only fires on an actual
-    # challenge response (D-35 reconcile) — so kagane never blocks on an android solve
-    # that cannot mint while no challenge is firing (mangaball precedent).
+    # On-demand clearance (261101-plw): on 2026-11-01 the kagane.moe API answered the
+    # deploy egress with no challenge, so clearance is LAZY — held clearance is
+    # attached if present and a real solve only fires on an actual challenge response
+    # (D-35 reconcile) — so kagane never blocks on an android solve that cannot mint
+    # while no challenge is firing (mangaball precedent). Since ~2026-11-24 the API
+    # DOES challenge the deploy egress; lazy still holds (one reactive solve, then the
+    # held clearance rides every call) — kagane-clearance-rejected.
     cloudflare_challenge_optional = True
     decrypt_scheme = None
     session_prep = None
