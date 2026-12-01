@@ -23,9 +23,13 @@ runs INSIDE an async test.
 
 from __future__ import annotations
 
+import asyncio
+
 import httpx
 import pytest
 
+from manga_gateway.app import create_app
+from manga_gateway.config import Settings
 from manga_gateway.framework.context import SourceContext
 from manga_gateway.framework.ratelimit import RateLimiter
 from manga_gateway.framework.session import SessionManager
@@ -54,9 +58,15 @@ def _ctx(
     *,
     rate_limit_per_minute: int = 600,
     download_rate_limit_per_minute: int | None = None,
+    image_rate_limit_per_second: int | None = None,
     transport: _RecordingTransport | None = None,
 ) -> SourceContext:
     session = SessionManager(transport or _RecordingTransport())
+    # 261201-ej5: only forward the image kwarg when set, so the pre-existing (a)-(e)
+    # tests keep exercising the exact constructor call they always did.
+    extra: dict[str, int] = {}
+    if image_rate_limit_per_second is not None:
+        extra["image_rate_limit_per_second"] = image_rate_limit_per_second
     return SourceContext(
         source_key="x",
         rate_limit_per_minute=rate_limit_per_minute,
@@ -64,6 +74,7 @@ def _ctx(
         session=session,
         ratelimiter=RateLimiter(),
         handle_store=HandleStore(),
+        **extra,  # type: ignore[arg-type]
     )
 
 
@@ -190,3 +201,91 @@ async def test_get_bytes_plain_with_headers_default_stays_unlimited() -> None:
     await ctx.get_bytes_plain_with_headers("https://x/img.jpg")
     assert transport.calls == 1
     assert ctx._limiter.has_capacity() is True
+
+
+# ───── (f) 261201-ej5: short-window per-source IMAGE bucket (bucket="image") ─────
+#
+# MangaBall's image host throttles ~120 req / 10 s per IP. A 60 s token bucket starts
+# full (a burst far over the window), so the image bucket uses a 1 s period. The image
+# bucket is a THIRD limiter: it never drains/blocks the API limiter, and a source that
+# declares nothing stays ungated on a ``bucket="image"`` call (today's behaviour).
+
+_IMG = "https://x/img.jpg"
+
+
+@pytest.mark.asyncio
+async def test_ratelimiter_for_source_time_period_defaults_to_60() -> None:
+    rl = RateLimiter()
+    short = rl.for_source("k", 8, time_period=1)
+    assert (short.max_rate, short.time_period) == (8, 1)
+    assert rl.for_source("k2", 60).time_period == 60
+
+
+@pytest.mark.asyncio
+async def test_image_rate_provisions_a_distinct_one_second_limiter() -> None:
+    ctx = _ctx(download_rate_limit_per_minute=24, image_rate_limit_per_second=8)
+    assert ctx._image_limiter is not None
+    assert (ctx._image_limiter.max_rate, ctx._image_limiter.time_period) == (8, 1)
+    assert ctx._image_limiter is not ctx._limiter
+    assert ctx._image_limiter is not ctx._download_limiter
+
+
+@pytest.mark.asyncio
+async def test_image_rate_none_provisions_no_image_limiter() -> None:
+    assert _ctx()._image_limiter is None
+
+
+@pytest.mark.asyncio
+async def test_image_bucket_caps_the_burst_without_touching_the_api_limiter() -> None:
+    transport = _RecordingTransport()
+    ctx = _ctx(
+        rate_limit_per_minute=1, image_rate_limit_per_second=2, transport=transport
+    )
+    assert ctx._image_limiter is not None
+    for _ in range(2):
+        await ctx.get_bytes_plain_with_headers(_IMG, bucket="image")
+    assert transport.calls == 2
+    assert ctx._image_limiter.has_capacity() is False
+    # The burst is capped at 2: a third call blocks on the image bucket.
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(
+            ctx.get_bytes_plain_with_headers(_IMG, bucket="image"), 0.1
+        )
+    assert transport.calls == 2
+    assert ctx._limiter.has_capacity() is True
+
+
+@pytest.mark.asyncio
+async def test_image_bucket_on_undeclared_source_is_ungated() -> None:
+    transport = _RecordingTransport()
+    ctx = _ctx(rate_limit_per_minute=1, transport=transport)
+    await ctx.get_bytes_plain_with_headers(_IMG, bucket="image")
+    assert transport.calls == 1
+    # Ungated as today — never falls back onto the search/API limiter.
+    assert ctx._limiter.has_capacity() is True
+
+
+class _StubImageSource:
+    key = "zz-ej5-image-stub"
+    rate_limit_per_minute = 600
+    image_rate_limit_per_second = 2
+
+
+class _StubPlainSource:
+    key = "zz-ej5-plain-stub"
+    rate_limit_per_minute = 600
+
+
+@pytest.mark.asyncio
+async def test_engine_context_wires_image_rate_limit_per_second() -> None:
+    app = create_app(Settings(api_key="test-key-deterministic-0123456789"))
+    async with app.router.lifespan_context(app):
+        engine = app.state.job_manager._engine
+        img_ctx = engine._build_context(_StubImageSource())
+        plain_ctx = engine._build_context(_StubPlainSource())
+    assert img_ctx._image_limiter is not None
+    assert (img_ctx._image_limiter.max_rate, img_ctx._image_limiter.time_period) == (
+        2,
+        1,
+    )
+    assert plain_ctx._image_limiter is None

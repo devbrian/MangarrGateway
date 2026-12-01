@@ -602,6 +602,11 @@ class JobEngine:
             download_rate_limit_per_minute=getattr(
                 source, "download_rate_limit_per_minute", None
             ),
+            # 261201-ej5: only the engine context gets the image bucket — it is the
+            # only context ``fetch_image`` ever runs on (search/recent never fetch).
+            image_rate_limit_per_second=getattr(
+                source, "image_rate_limit_per_second", None
+            ),
             session=self._session,
             ratelimiter=self._ratelimiter,
             handle_store=self._handle_store,
