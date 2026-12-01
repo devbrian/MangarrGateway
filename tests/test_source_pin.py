@@ -17,14 +17,18 @@ request paths (that is Plan 02):
 
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
 import random
 
 import httpx
 import pytest
+import respx
 from pydantic import SecretStr
 
 from manga_gateway.config import Settings
+from manga_gateway.framework.android_solver import AndroidSolver
 from manga_gateway.framework.base import Source
 from manga_gateway.framework.context import SourceContext
 from manga_gateway.framework.proxy_pool import PooledProxy, ProxyPool
@@ -326,3 +330,248 @@ async def test_pinned_search_rotates_off_dead_pin_on_transport_error(
         assert _FAKE_PASS not in caplog.text  # T-4im-01: host:port only
     finally:
         await pool.aclose()
+
+
+# ───────── pin rotation thrash + solve-failure rotation (261201-39j) ─────────
+#
+# Production 2026-12-01: a 2-minute host outage made every in-flight mangadot
+# request fail on the one pinned proxy at once. Each rotated the SHARED pin
+# independently, so the pin changed several times a second, healthy proxies were
+# cooled, and a freshly minted clearance (valid only on the IP that earned it) was
+# thrown away. Then a failed solve on the pin never rotated it. These tests pin
+# both fixes.
+
+
+def test_rotate_with_failed_rotates_when_failed_is_current() -> None:
+    """261201-39j: ``failed`` equal to the current pin → the legacy rotation."""
+    pins = SourcePinnedProxies(_pool(3))
+    first = pins.get_or_acquire("mangadot")
+    assert first is not None
+    rotated = pins.rotate("mangadot", failed=first, exclude={first.selection_key})
+    assert rotated is not None
+    assert rotated.selection_key != first.selection_key
+    assert pins.current("mangadot") is rotated
+
+
+def test_rotate_adopts_sibling_pin_without_cooling_it(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """261201-39j (b): a straggler failing on an OLD pin adopts the sibling's new pin —
+    no second rotation, no cooldown of the healthy new pin, one "cooled down" log."""
+    pool = _pool(2)
+    pins = SourcePinnedProxies(pool)
+    p1 = pins.get_or_acquire("mangadot")
+    assert p1 is not None
+    with caplog.at_level(logging.INFO, logger="manga_gateway"):
+        p2 = pins.rotate("mangadot", failed=p1, exclude={p1.selection_key})
+        assert p2 is not None and p2.selection_key != p1.selection_key
+        adopted = pins.rotate("mangadot", failed=p1, exclude={p1.selection_key})
+    assert adopted is p2
+    assert pins.current("mangadot") is p2
+    # P2 was NOT cooled: it is still acquirable once P1 is excluded.
+    assert pool.acquire(exclude={p1.selection_key}) is p2
+    cooled = [r for r in caplog.records if "cooled down" in r.getMessage()]
+    assert len(cooled) == 1
+
+
+def test_rotate_does_not_adopt_a_pin_this_request_already_failed_on() -> None:
+    """261201-39j: a current pin in ``exclude`` is never adopted — normal rotate."""
+    pins = SourcePinnedProxies(_pool(3))
+    p1 = pins.get_or_acquire("mangadot")
+    assert p1 is not None
+    p2 = pins.rotate("mangadot", failed=p1, exclude={p1.selection_key})
+    assert p2 is not None
+    p3 = pins.rotate(
+        "mangadot", failed=p1, exclude={p1.selection_key, p2.selection_key}
+    )
+    assert p3 is not None
+    assert p3.selection_key not in {p1.selection_key, p2.selection_key}
+    assert pins.current("mangadot") is p3
+
+
+_SIDECAR = "http://android-solver.invalid:8191"
+_MOBILE_UA = "Mozilla/5.0 (Linux; Android 11; Pixel 4) Chrome/120 Mobile"
+
+
+class _Net:
+    """The scripted world for one test: which proxy ports are dead / can't solve.
+
+    * ``dead`` — the proxy itself is down: every request raises ``ProxyError``;
+    * ``challenge_always`` — the origin challenges every request through that IP (a
+      proxy Cloudflare will not clear);
+    * ``solve_fail`` — the sidecar /solve through that proxy returns 504 (the sidecar's
+      mapping of "clearance not minted … before deadline").
+
+    A live proxy returns 200 only when the request carries ``cf_clearance=tok-<port>`` —
+    the clearance minted through THAT proxy — else a Cloudflare challenge 403.
+    """
+
+    def __init__(self) -> None:
+        self.dead: set[int] = set()
+        self.challenge_always: set[int] = set()
+        self.solve_fail: set[int] = set()
+        self.solves: list[int] = []
+        self.transports: dict[int, _PortTransport] = {}
+        self.barrier: asyncio.Event | None = None
+        self.barrier_n = 0
+
+    def factory(self, settings: object, *, proxy_override: object) -> _PortTransport:
+        url = (
+            proxy_override.url
+            if isinstance(proxy_override, httpx.Proxy)
+            else httpx.URL(str(proxy_override))
+        )
+        assert url.port is not None
+        t = _PortTransport(url.port, self)
+        self.transports[url.port] = t
+        return t
+
+    def solve(self, request: httpx.Request) -> httpx.Response:
+        server = json.loads(request.content)["proxy"]["server"]
+        port = httpx.URL(server).port
+        assert port is not None
+        self.solves.append(port)
+        if port in self.solve_fail:
+            return httpx.Response(504, json={"detail": "clearance not minted"})
+        return httpx.Response(
+            200,
+            json={
+                "cf_clearance": f"tok-{port}",
+                "user_agent": _MOBILE_UA,
+                "host": "mangadot.net",
+                "cf_clearance_expires": 2000000000.0,
+            },
+        )
+
+
+class _PortTransport:
+    def __init__(self, port: int, net: _Net) -> None:
+        self.port = port
+        self.net = net
+        self.calls = 0
+
+    async def request(self, method: str, url: str, **kwargs: object) -> httpx.Response:
+        self.calls += 1
+        req = httpx.Request(method, url)
+        net = self.net
+        if self.port in net.dead:
+            if net.barrier is not None:
+                # Hold every request on the dead pin until all N are in flight on it.
+                if self.calls >= net.barrier_n:
+                    net.barrier.set()
+                await net.barrier.wait()
+            raise httpx.ProxyError("dead pin", request=req)
+        headers = kwargs.get("headers") or {}
+        assert isinstance(headers, dict)
+        cookie = str(headers.get("Cookie", ""))
+        if (
+            self.port not in net.challenge_always
+            and f"cf_clearance=tok-{self.port}" in cookie
+        ):
+            return httpx.Response(200, json={"ok": True}, request=req)
+        return httpx.Response(
+            403,
+            headers={"server": "cloudflare", "cf-mitigated": "challenge"},
+            request=req,
+        )
+
+    async def aclose(self) -> None:
+        pass
+
+
+def _net_pool(net: _Net, n: int) -> ProxyPool:
+    return ProxyPool(
+        [
+            PooledProxy(_FAKE_HOST, 8000 + i, _FAKE_USER, SecretStr(_FAKE_PASS))
+            for i in range(n)
+        ],
+        settings=_settings(),
+        cooldown_seconds=300.0,
+        transport_factory=net.factory,  # type: ignore[arg-type]
+        rng=random.Random(0),
+    )
+
+
+def _net_solver(pins: SourcePinnedProxies, **over: object) -> AndroidSolver:
+    kwargs: dict[str, object] = {
+        "base_url": _SIDECAR,
+        "api_key": SecretStr("sidecar-secret"),
+        "challenge_urls": {"mangadot": "https://mangadot.net/"},
+        "timeout_s": 5.0,
+        "source_pins": pins,
+        "solve_search_keys": {"mangadot"},
+    }
+    kwargs.update(over)
+    solver = AndroidSolver(**kwargs)  # type: ignore[arg-type]
+    solver._solve_retry_backoff_s = 0.0
+    return solver
+
+
+def _net_ctx(
+    pins: SourcePinnedProxies,
+    solver: object,
+    *,
+    retry_attempts: int = 1,
+    image_proxy_max_attempts: int = 3,
+    solve_search_via_proxy_pool: bool = True,
+    cloudflare_challenge_optional: bool = True,
+) -> SourceContext:
+    return SourceContext(
+        source_key="mangadot",
+        rate_limit_per_minute=6000,
+        session=SessionManager(_ForbiddenTransport()),  # type: ignore[arg-type]
+        ratelimiter=RateLimiter(),
+        handle_store=HandleStore(),
+        solver=solver,  # type: ignore[arg-type]
+        antibot="cloudflare",
+        cloudflare_challenge_optional=cloudflare_challenge_optional,
+        source_pins=pins,
+        solve_search_via_proxy_pool=solve_search_via_proxy_pool,
+        retry_attempts=retry_attempts,
+        image_proxy_max_attempts=image_proxy_max_attempts,
+    )
+
+
+def _port(proxy: PooledProxy | None) -> int:
+    assert proxy is not None
+    return proxy.port
+
+
+@respx.mock
+async def test_concurrent_failures_on_one_pin_rotate_once_and_share_one_solve(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """261201-39j (a): 5 concurrent requests all in flight on one dead pin. Oracle:
+    every request succeeds; only the dead proxy is cooled; the dead transport saw 5
+    calls; exactly one other proxy took the retries; ONE /solve ran, through that new
+    pin; and the new pin is the source's pin. No credential reaches a log line."""
+    net = _Net()
+    pool = _net_pool(net, 6)
+    pins = SourcePinnedProxies(pool)
+    dead = pins.get_or_acquire("mangadot")
+    assert dead is not None
+    net.dead.add(dead.port)
+    net.barrier = asyncio.Event()
+    net.barrier_n = 5
+    respx.post(f"{_SIDECAR}/solve").mock(side_effect=net.solve)
+    solver = _net_solver(pins)
+    ctx = _net_ctx(pins, solver)
+    try:
+        with caplog.at_level(logging.INFO, logger="manga_gateway"):
+            async with asyncio.timeout(10), asyncio.TaskGroup() as tg:
+                tasks = [
+                    tg.create_task(ctx.get_json("https://mangadot.net/api/x"))
+                    for _ in range(5)
+                ]
+        assert [t.result() for t in tasks] == [{"ok": True}] * 5
+        assert set(pool._cooldowns) == {dead.selection_key}
+        assert net.transports[dead.port].calls == 5
+        used = [p for p, t in net.transports.items() if p != dead.port and t.calls]
+        assert len(used) == 1
+        assert net.solves == used
+        assert _port(pins.current("mangadot")) == used[0]
+        assert _FAKE_PASS not in caplog.text  # T-39j-01: host:port only
+        assert dead.selection_key not in caplog.text
+    finally:
+        await pool.aclose()
+        await solver.aclose()

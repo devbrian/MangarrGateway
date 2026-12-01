@@ -1096,9 +1096,10 @@ class SourceContext:
             # ``mark_failed`` cools it down, so the NEXT request's ``_set_search_pin``
             # also rides the new pin. No per-rotation reset token is needed: the outer
             # ``finally`` resets ``pin_token``, discarding the intermediate sets.
-            # ponytail: concurrent requests failing on the same dead pin may each
-            # rotate and briefly cool a good proxy (same race as D-08); upgrade = only
-            # rotate while ``current(source_key)`` is still the failed pin.
+            # 261201-39j: ``rotate(failed=old)`` is a compare-and-swap, so concurrent
+            # failures on one pin rotate it ONCE — stragglers adopt the sibling's new
+            # pin, and their CF challenges on that shared pin coalesce into the
+            # AndroidSolver's single-flight ``_coalesce`` solve.
             tried: set[str] = set()
             while True:
                 try:
@@ -1121,11 +1122,13 @@ class SourceContext:
                     if len(tried) >= self._image_proxy_max_attempts:
                         raise
                     assert self._source_pins is not None  # a pin token implies pins
-                    new_pin = self._source_pins.rotate(self._source_key, exclude=tried)
+                    new_pin = self._source_pins.rotate(
+                        self._source_key, failed=old, exclude=tried
+                    )
                     if new_pin is None:
                         raise  # pool exhausted — surface the last transport error
                     _log.info(
-                        "search proxy %s failed (%s) — rotating to %s",
+                        "search proxy %s failed (%s) — pin rotated, now on %s",
                         old.identity,
                         type(exc).__name__,
                         new_pin.identity,
@@ -1346,11 +1349,15 @@ class SourceContext:
         """
         assert self._source_pins is not None  # caller gated this
         tried: set[str] = set()
-        current = _ACTIVE_PROXY.get()
-        if current is not None:
-            tried.add(current.selection_key)
+        # 261201-39j: the pin this request last tried, passed as ``failed=`` so
+        # concurrent origin-403s on one pin rotate it once (stragglers adopt).
+        last = _ACTIVE_PROXY.get()
+        if last is not None:
+            tried.add(last.selection_key)
         for _ in range(self._image_proxy_max_attempts):
-            new_pin = self._source_pins.rotate(self._source_key, exclude=tried)
+            new_pin = self._source_pins.rotate(
+                self._source_key, failed=last, exclude=tried
+            )
             if new_pin is None:
                 # Pool exhausted — never re-use a known-bad IP (T-4im-03 terminal).
                 raise SourceError(
@@ -1359,6 +1366,7 @@ class SourceContext:
                     status=status,
                 )
             tried.add(new_pin.selection_key)
+            last = new_pin
             token = _ACTIVE_PROXY.set(new_pin)
             try:
                 # force_cf=True: re-mint clearance on the NEW pin (D-05) + retry through
