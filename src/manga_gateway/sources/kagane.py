@@ -277,7 +277,16 @@ class KaganeSource(Source):
                 params={"page": 0, "size": _SEARCH_PAGE_SIZE},
             )
             content = body.get("content")
-            rows = [r for r in (content or []) if isinstance(r, dict)]
+            # kagane-clearance-rejected: drop unwanted-language editions BEFORE the
+            # relevance cap — kagane lists one series row per translation, and for
+            # "Chainsaw Man" nine same-titled foreign editions out-rank the English
+            # one (row 10), so capping first kept five foreign rows and returned
+            # nothing. Safe under the resolve cache: its key carries the languages.
+            rows = [
+                r
+                for r in (content or [])
+                if isinstance(r, dict) and self._language_wanted(req.languages, r)
+            ]
             return prune_candidates(
                 rows,
                 req.query or "",
@@ -292,6 +301,8 @@ class KaganeSource(Source):
         )
         # Drop candidates whose translated language the caller excluded (cheap
         # pre-filter so a discarded language costs no series-detail fan-out call).
+        # Already applied inside ``_resolve_fn``; kept as a guard for a resolution
+        # cached by an older build.
         candidates = [c for c in candidates if self._language_wanted(req.languages, c)]
         ctx.candidates_enumerated = len(candidates)
         per_candidate_limit = req.limit or 50
