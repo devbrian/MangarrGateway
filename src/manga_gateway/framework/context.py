@@ -99,7 +99,8 @@ class _PinSolveFailed(Exception):
 
     Control-flow signal only: raised while this request's search pin is active (the
     solver raised, or a CF challenge survived the forced re-solve) and caught by the
-    rotation loop in ``SourceContext._request_response``, which rotates the pin. It
+    rotation loop in ``SourceContext._request_response``, which rotates the pin (or,
+    inside the origin-block retry, by that retry's own loop — PR #390 review). It
     never escapes ``_request_response`` — a spent budget becomes a ``SourceError``.
     """
 
@@ -1396,6 +1397,7 @@ class SourceContext:
                     op=op,
                     bucket=bucket,
                     status=resp.status_code,
+                    pinned=pinned,
                 )
             raise SourceError(
                 "source_unavailable",
@@ -1418,6 +1420,7 @@ class SourceContext:
         op: str,
         bucket: Literal["default", "download"],
         status: int,
+        pinned: bool = False,
     ) -> httpx.Response:
         """D-08 origin-403 recovery: rotate the pin + re-solve on the new IP + retry.
 
@@ -1438,6 +1441,12 @@ class SourceContext:
         tried IN PLACE upstream (cheap re-solve); only a surviving non-CF origin-403
         reaches here, so the order composes (cheap CF re-solve first, expensive rotate
         only if it survives).
+
+        PR #390 review (261201-39j): a FAILED forced solve on a replacement pin spends
+        one iteration of THIS loop and rotates again — it never reaches the caller's
+        rotation loop, so the two budgets cannot multiply. ``pinned`` is the caller's
+        search-pin state: on success the replacement stays the task's active proxy so
+        the caller records the proxy that actually served the response.
         """
         assert self._source_pins is not None  # caller gated this
         tried: set[str] = set()
@@ -1475,7 +1484,19 @@ class SourceContext:
                     extra_headers=extra_headers,
                     op=op,
                     bucket=bucket,
+                    pinned=True,  # the solve below runs through ``new_pin``
                 )
+            except _PinSolveFailed:
+                # PR #390 review (261201-39j): the replacement IP could not be cleared
+                # — previously the raw solver error escaped here. Rotate again inside
+                # this loop's own budget (the next ``rotate(failed=last)`` cools it).
+                _log.info(
+                    "solve failed on %s (source=%s op=%s) — rotating pin again",
+                    new_pin.identity,  # host:port only — NEVER creds (T-16-03)
+                    self._source_key,
+                    op,
+                )
+                continue
             finally:
                 _ACTIVE_PROXY.reset(token)
             # The survivor is already the singleton's ``current(source_key)`` (rotate
@@ -1483,6 +1504,12 @@ class SourceContext:
             # no dangling contextvar set needed (the response below is already fetched).
             if resp.status_code not in _PERMANENT_STATUSES:
                 resp.raise_for_status()  # 5xx → retried by tenacity
+                if pinned:
+                    # PR #390 review (261201-39j): ``new_pin`` served this response, so
+                    # the caller must record IT as the served pin (not the blocked pin
+                    # the ``finally`` above restored). The caller's ``finally`` resets
+                    # its own token, discarding this set.
+                    _ACTIVE_PROXY.set(new_pin)
                 return resp
             # Still blocked → if it is ANOTHER origin block, keep rotating; otherwise
             # the new IP hit a different terminal 4xx (e.g. a 404) — stop rotating.

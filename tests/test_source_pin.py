@@ -50,6 +50,7 @@ from .test_job_engine import _make_job
 from .test_placeholder_guard import _distinct_png, _placeholder
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
     from manga_gateway.jobs.store import JobStore
@@ -108,7 +109,7 @@ def test_as_solve_dict_does_not_change_redaction() -> None:
 # ───────────────────────── SourcePinnedProxies (Task 2) ─────────────────────────
 
 
-def _pool(n: int) -> ProxyPool:
+def _pool(n: int, clock: Callable[[], float] = time.monotonic) -> ProxyPool:
     """A real ``ProxyPool`` over ``n`` fake-credential (no real proxy) entries."""
     proxies = [PooledProxy(host=_FAKE_HOST, port=8000 + i) for i in range(n)]
     return ProxyPool(
@@ -116,6 +117,7 @@ def _pool(n: int) -> ProxyPool:
         settings=_settings(),
         cooldown_seconds=300.0,
         rng=random.Random(0),
+        clock=clock,
     )
 
 
@@ -426,6 +428,7 @@ class _Net:
         self.dead: set[int] = set()
         self.challenge_always: set[int] = set()
         self.solve_fail: set[int] = set()
+        self.origin_block: set[int] = set()  # plain (non-CF) 403 on every request
         self.solves: list[int] = []
         self.transports: dict[int, _PortTransport] = {}
         self.barrier: asyncio.Event | None = None
@@ -477,6 +480,8 @@ class _PortTransport:
                     net.barrier.set()
                 await net.barrier.wait()
             raise httpx.ProxyError("dead pin", request=req)
+        if self.port in net.origin_block:
+            return httpx.Response(403, text="forbidden", request=req)
         headers = kwargs.get("headers") or {}
         assert isinstance(headers, dict)
         cookie = str(headers.get("Cookie", ""))
@@ -531,6 +536,7 @@ def _net_ctx(
     image_proxy_max_attempts: int = 3,
     solve_search_via_proxy_pool: bool = True,
     cloudflare_challenge_optional: bool = True,
+    is_origin_block_fn: Callable[[httpx.Response], bool] | None = None,
 ) -> SourceContext:
     return SourceContext(
         source_key="mangadot",
@@ -545,7 +551,14 @@ def _net_ctx(
         solve_search_via_proxy_pool=solve_search_via_proxy_pool,
         retry_attempts=retry_attempts,
         image_proxy_max_attempts=image_proxy_max_attempts,
+        is_origin_block_fn=is_origin_block_fn,
     )
+
+
+def _solve_port(request: httpx.Request) -> int:
+    port = httpx.URL(json.loads(request.content)["proxy"]["server"]).port
+    assert port is not None
+    return port
 
 
 def _port(proxy: PooledProxy | None) -> int:
@@ -674,6 +687,102 @@ async def test_solve_failure_rotation_is_bounded_by_the_attempt_budget() -> None
         assert exc_info.value.code == "source_unavailable"
         assert len(net.solves) == 3
         assert len(set(net.solves)) == 3
+    finally:
+        await pool.aclose()
+        await solver.aclose()
+
+
+def _plain_403(resp: httpx.Response) -> bool:
+    return resp.status_code == 403 and "cf-mitigated" not in resp.headers
+
+
+@respx.mock
+async def test_origin_block_retry_records_the_proxy_that_served() -> None:
+    """PR #390 review (261201-39j): P1 origin-blocks, the retry through P2 serves the
+    response. Oracle: ``served_pin()`` is P2 — the proxy a placeholder rotation must
+    name. Before the fix it was P1 (restored by the retry's ``finally``), so the
+    rotation no-op'd and P2 stayed pinned."""
+    net = _Net()
+    pool = _net_pool(net, 3)
+    pins = SourcePinnedProxies(pool)
+    p1 = pins.get_or_acquire("mangadot")
+    assert p1 is not None
+    net.origin_block.add(p1.port)
+    respx.post(f"{_SIDECAR}/solve").mock(side_effect=net.solve)
+    solver = _net_solver(pins)
+    ctx = _net_ctx(pins, solver, is_origin_block_fn=_plain_403)
+    try:
+        assert await ctx.get_json("https://mangadot.net/api/x") == {"ok": True}
+        p2 = pins.current("mangadot")
+        assert p2 is not None and p2.port != p1.port
+        assert SourceContext.served_pin() is p2
+    finally:
+        await pool.aclose()
+        await solver.aclose()
+
+
+@respx.mock
+async def test_solve_failure_on_origin_block_replacement_rotates_in_budget() -> None:
+    """PR #390 review (261201-39j): P1 origin-blocks and the forced solve on its
+    replacement fails. Oracle (``retry_attempts=1``): the request still succeeds on a
+    third proxy, /solve ran once per replacement, the failed replacement is cooled.
+    Before the fix the sidecar 504 HTTPStatusError escaped the request."""
+    net = _Net()
+    pool = _net_pool(net, 4)
+    pins = SourcePinnedProxies(pool)
+    p1 = pins.get_or_acquire("mangadot")
+    assert p1 is not None
+    net.origin_block.add(p1.port)
+    # Whichever proxy replaces P1 cannot mint; every later one can.
+    respx.post(f"{_SIDECAR}/solve").mock(
+        side_effect=lambda request: (
+            net.solve_fail.add(_solve_port(request)) if not net.solves else None,
+            net.solve(request),
+        )[1]
+    )
+    solver = _net_solver(pins)
+    solver._solve_max_attempts = 1
+    ctx = _net_ctx(pins, solver, is_origin_block_fn=_plain_403)
+    try:
+        assert await ctx.get_json("https://mangadot.net/api/x") == {"ok": True}
+        assert len(net.solves) == 2 and len(set(net.solves)) == 2
+        bad, good = net.solves
+        assert _port(pins.current("mangadot")) == good
+        cooled = {p.port for p in pool._proxies if p.selection_key in pool._cooldowns}
+        assert cooled == {p1.port, bad}
+    finally:
+        await pool.aclose()
+        await solver.aclose()
+
+
+@respx.mock
+async def test_origin_block_retry_solve_failures_stay_in_one_budget() -> None:
+    """PR #390 review (261201-39j): P1 origin-blocks and NO replacement can mint.
+    Oracle: ``source_unavailable`` after exactly ``image_proxy_max_attempts`` (3)
+    /solve POSTs — the origin-block loop's own budget, not multiplied by the
+    solve-failure rotation loop around it nor by ``retry_attempts=2``."""
+    net = _Net()
+    pool = _net_pool(net, 12)
+    pins = SourcePinnedProxies(pool)
+    p1 = pins.get_or_acquire("mangadot")
+    assert p1 is not None
+    net.origin_block.add(p1.port)
+    net.solve_fail.update(8000 + i for i in range(12))
+    respx.post(f"{_SIDECAR}/solve").mock(side_effect=net.solve)
+    solver = _net_solver(pins)
+    solver._solve_max_attempts = 1
+    ctx = _net_ctx(
+        pins,
+        solver,
+        retry_attempts=2,
+        image_proxy_max_attempts=3,
+        is_origin_block_fn=_plain_403,
+    )
+    try:
+        with pytest.raises(SourceError) as exc_info:
+            await ctx.get_json("https://mangadot.net/api/x")
+        assert exc_info.value.code == "source_unavailable"
+        assert len(net.solves) == 3 and len(set(net.solves)) == 3
     finally:
         await pool.aclose()
         await solver.aclose()
