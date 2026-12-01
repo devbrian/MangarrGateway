@@ -25,6 +25,7 @@ No network: a fake ``SourceContext`` returns canned integrity + book-token bodie
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Iterator
 from typing import Any
 
@@ -322,6 +323,71 @@ async def test_webview_unavailable_is_source_unavailable(
         await KaganeSource().fetch_manifest("bookX", ctx)  # type: ignore[arg-type]
     assert excinfo.value.code == "source_unavailable"
     assert "drmtok" not in str(excinfo.value)
+
+
+class _FailsOnBatch(_FakeWebviewSolver):
+    """Serves batches normally until batch ``n`` (1-based), which raises ``error``."""
+
+    def __init__(self, n: int, error: BaseException) -> None:
+        super().__init__()
+        self._n, self._boom = n, error
+
+    async def fetch_images_in_webview(
+        self,
+        source_key: str,
+        page_url: str,
+        urls: list[str],
+        *,
+        timeout: float | None = None,  # noqa: ASYNC109 — mirrors the router kwarg
+        cors: bool = False,
+    ) -> list[bytes | None]:
+        if len(self.calls) + 1 == self._n:
+            self.calls.append((source_key, page_url, list(urls), cors))
+            raise self._boom
+        return await super().fetch_images_in_webview(
+            source_key, page_url, urls, timeout=timeout, cors=cors
+        )
+
+
+@pytest.mark.parametrize(
+    "error",
+    [httpx.ConnectError("sidecar gone"), asyncio.CancelledError()],
+    ids=["transport-error", "cancelled"],
+)
+@pytest.mark.asyncio
+async def test_aborted_prefetch_releases_the_pages_it_already_stashed(
+    error: BaseException,
+) -> None:
+    """PR #384 review (round 3): batch 3 of 3 fails, so no manifest is returned and
+    nothing would ever pop batches 1-2 — 20 pages of bytes stayed in the process-wide
+    stash (keyed by the token-bearing URL) until the TTL or byte cap."""
+    solver = _FailsOnBatch(3, error)
+    ctx = _FakeCtxForManifest(pages=_pages(23), solver=solver)
+    with pytest.raises((SourceError, asyncio.CancelledError)):
+        await KaganeSource().fetch_manifest("bookX", ctx)  # type: ignore[arg-type]
+    assert len(solver.calls) == 3
+    assert len(kagane._webview_image_stash) == 0
+
+
+@pytest.mark.asyncio
+async def test_aborted_prefetch_keeps_entries_another_job_stored() -> None:
+    # Two jobs resolve the same chapter and get the same token → the same URLs. Job B
+    # re-stashes a page (its own bytes object) while job A is still prefetching; when
+    # A then aborts it must release only what IS still its own.
+    theirs = b"job-B-bytes"
+
+    class _Interleaved(_FailsOnBatch):
+        async def fetch_images_in_webview(self, *a: Any, **k: Any) -> Any:
+            if len(self.calls) == 1:  # between A's batch 1 and its failing batch 2
+                first = self.calls[0][2][0]
+                kagane._webview_image_stash[first] = theirs
+            return await super().fetch_images_in_webview(*a, **k)
+
+    solver = _Interleaved(2, httpx.ConnectError("sidecar gone"))
+    ctx = _FakeCtxForManifest(pages=_pages(15), solver=solver)
+    with pytest.raises(SourceError):
+        await KaganeSource().fetch_manifest("bookX", ctx)  # type: ignore[arg-type]
+    assert list(kagane._webview_image_stash.values()) == [theirs]
 
 
 def test_webview_stash_is_bounded_by_bytes() -> None:

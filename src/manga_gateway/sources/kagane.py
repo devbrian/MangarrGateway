@@ -536,13 +536,28 @@ class KaganeSource(Source):
         # 4. kagane-clearance-rejected: prefetch every page through the WebView in
         # chunks and stash the bytes for ``fetch_image`` (a ``None`` = that page
         # failed; it is retried singly there).
-        for i in range(0, len(urls), _WEBVIEW_FETCH_CHUNK):
-            chunk = urls[i : i + _WEBVIEW_FETCH_CHUNK]
-            for url, data in zip(
-                chunk, await self._webview_fetch(ctx, chunk), strict=True
-            ):
-                if data is not None:
-                    _webview_image_stash[url] = data
+        #
+        # PR #384 review (round 3): the stash is process-wide and keyed by the
+        # token-bearing URL. If a later chunk fails (or the job is cancelled) the
+        # manifest is never returned, so nothing would ever pop the earlier chunks —
+        # they sat there until the TTL / byte cap. Release exactly what THIS prefetch
+        # put in (identity-checked, so an entry another in-flight job for the same
+        # chapter stored under the same URL is left alone).
+        stashed: dict[str, bytes] = {}
+        try:
+            for i in range(0, len(urls), _WEBVIEW_FETCH_CHUNK):
+                chunk = urls[i : i + _WEBVIEW_FETCH_CHUNK]
+                for url, data in zip(
+                    chunk, await self._webview_fetch(ctx, chunk), strict=True
+                ):
+                    if data is not None:
+                        _webview_image_stash[url] = data
+                        stashed[url] = data
+        except BaseException:
+            for url, data in stashed.items():
+                if _webview_image_stash.get(url) is data:
+                    _webview_image_stash.pop(url, None)
+            raise
         return urls
 
     async def _webview_fetch(
