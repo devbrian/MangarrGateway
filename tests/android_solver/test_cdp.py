@@ -195,19 +195,54 @@ def test_cdp_call_collecting_returns_events_before_matching_response() -> None:
     assert ws.frames == [json.dumps(after)]  # frames after the match are not consumed
 
 
-def test_effective_user_agent_rewrites_redroid_model() -> None:
-    """261101-plw: mangadot's WAF blocks the literal emulator model; a phone model in
-    the SAME UA gets the solvable challenge. Only the model token changes."""
-    raw = (
-        "Mozilla/5.0 (Linux; Android 11; redroid11_x86_64 Build/RD2A.211001.002; wv) "
+# The exact UA every deployed redroid lane reports (ro.product.model redroid11_x86_64,
+# ro.build.id RD2A.211001.002, com.android.webview 125.0.6422.113).
+_REDROID_RAW_UA = (
+    "Mozilla/5.0 (Linux; Android 11; redroid11_x86_64 Build/RD2A.211001.002; wv) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/125.0.6422.113 "
+    "Mobile Safari/537.36"
+)
+
+
+def test_effective_user_agent_rewrites_redroid_device_to_real_persona() -> None:
+    """261101-plw + mangadot-placeholder-pages: the emulator model AND its build token
+    are rewritten together into a real Pixel-4 persona; everything else is untouched."""
+    assert effective_user_agent(_REDROID_RAW_UA) == (
+        "Mozilla/5.0 (Linux; Android 11; Pixel 4 Build/RQ3A.211001.001; wv) "
         "AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/125.0.6422.113 "
         "Mobile Safari/537.36"
     )
-    assert effective_user_agent(raw) == raw.replace("redroid11_x86_64", "Pixel 4")
-    phone = raw.replace("redroid11_x86_64", "Pixel 4")
-    assert effective_user_agent(phone) == phone  # identity for a real device
+    # A model with no build token still lands on the full persona.
+    assert effective_user_agent(
+        "Mozilla/5.0 (Linux; Android 11; redroid11_x86_64)"
+    ) == ("Mozilla/5.0 (Linux; Android 11; Pixel 4 Build/RQ3A.211001.001)")
     assert effective_user_agent(None) is None
     assert effective_user_agent("") == ""
+
+
+def test_effective_user_agent_never_emits_the_placeholder_signature() -> None:
+    """mangadot-placeholder-pages regression: the 261101-plw persona paired the phone
+    model with the EMULATOR build id ("Pixel 4 Build/RD2A.211001.002") — the exact
+    signature mangadot answers with its "Read at https://mangadot.net" placeholder on
+    every page image. No rewritten UA may carry the emulator build id or model."""
+    ua = effective_user_agent(_REDROID_RAW_UA)
+    assert ua is not None
+    assert "RD2A" not in ua
+    assert "redroid" not in ua
+    assert "Pixel 4 Build/RD2A" not in ua
+
+
+def test_effective_user_agent_is_identity_for_a_real_device() -> None:
+    """A UA with no emulator model passes through byte-for-byte (incl. the persona
+    itself, so the rewrite is idempotent and the minted-UA readers agree)."""
+    real = (
+        "Mozilla/5.0 (Linux; Android 13; SM-S911B Build/TP1A.220624.014; wv) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/125.0.6422.113 "
+        "Mobile Safari/537.36"
+    )
+    assert effective_user_agent(real) == real
+    persona = effective_user_agent(_REDROID_RAW_UA)
+    assert effective_user_agent(persona) == persona
 
 
 def test_wait_for_event_skips_responses_and_other_events() -> None:
