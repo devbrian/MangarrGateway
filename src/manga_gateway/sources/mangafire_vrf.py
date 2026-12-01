@@ -42,6 +42,7 @@ import hashlib
 import hmac
 import json
 import re
+import time
 import zlib
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -101,6 +102,12 @@ _MAX_JOBS_PER_DRAIN = 100_000
 # Python settles it between job drains) instead of called synchronously.
 _MEMORY_LIMIT = 128 * 1024 * 1024
 _TIME_LIMIT_S = 5.0
+# PR #384 review: ``_TIME_LIMIT_S`` is PER engine call (QuickJS re-arms its interrupt
+# clock on every eval / ``execute_pending_job``), so the job-count and round caps alone
+# let one hostile call hold the single shared ``_JS_THREAD`` for jobs x 5 s. This is
+# the CUMULATIVE wall-clock budget of one sign / decode / build; the worst overshoot
+# is one more engine call, keeping the total inside the ~30 s per-source budget.
+_CALL_BUDGET_S = 10.0
 
 # The quickjs wrapper warns that different threads touching one runtime CRASH "even if
 # it is not at the same time", so EVERY quickjs call (Context, limits, eval, job drain)
@@ -620,14 +627,30 @@ def _crypto_op(op: Mapping[str, Any]) -> bytes:
         out = inflater.decompress(data, _MAX_INFLATE_BYTES)
         if inflater.unconsumed_tail:
             raise ValueError("inflated body exceeds the size cap")
+        if not inflater.eof:
+            # PR #384 review: zlib hands back the bytes of a stream that never
+            # reached its end marker without complaint; the browser's
+            # DecompressionStream this stands in for errors on it. Truncated →
+            # a decode error, never a partial body.
+            raise ValueError("compressed stream ended before its end marker")
         return out
     raise ValueError(f"unsupported op {kind!r}")
 
 
-def _drain_jobs(ctx: Any) -> None:
+def _check_budget(deadline: float) -> None:
+    if time.monotonic() > deadline:
+        raise RuntimeError("signer call exceeded its time budget")
+
+
+def _drain_jobs(ctx: Any, deadline: float) -> None:
+    """Run queued promise jobs until none is left, the count cap, or ``deadline``.
+
+    Jobs still queued when the budget runs out stay queued (PR #384 review).
+    """
     for _ in range(_MAX_JOBS_PER_DRAIN):
         if not ctx.execute_pending_job():
             return
+        _check_budget(deadline)
     raise RuntimeError("runaway promise job queue")
 
 
@@ -637,13 +660,15 @@ def _run_async(ctx: Any, fn_js: str) -> Any:
 
     MUST be called on ``_JS_THREAD``.
     """
+    deadline = time.monotonic() + _CALL_BUDGET_S
     ctx.eval(f"__mfStart({fn_js});")
     for _ in range(_MAX_BRIDGE_ROUNDS):
-        _drain_jobs(ctx)
+        _drain_jobs(ctx, deadline)
         ops = json.loads(ctx.eval("__mfTake()"))
         if not ops:
             break
         for op in ops:
+            _check_budget(deadline)
             try:
                 result = _crypto_op(op)
             except Exception:  # noqa: BLE001 — a failed op rejects its JS promise
@@ -704,7 +729,7 @@ class MangaFireProtection:
         for name, value in boot.items():
             ctx.eval(f"window[{json.dumps(name)}] = {json.dumps(value)};")
         ctx.eval(script)
-        _drain_jobs(ctx)
+        _drain_jobs(ctx, time.monotonic() + _CALL_BUDGET_S)
         ref = self.ref
         args = ", ".join(
             json.dumps(v)

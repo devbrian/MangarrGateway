@@ -37,6 +37,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from manga_gateway.framework.errors import SourceError
 from manga_gateway.handles.store import HandleStore
+from manga_gateway.sources import mangafire_vrf
 from manga_gateway.sources.mangafire import MangaFireSource
 from manga_gateway.sources.mangafire_vrf import (
     MangaFireProtection,
@@ -406,6 +407,68 @@ def test_decode_tampered_ciphertext_is_decode_reason() -> None:
         _protection().decode(200, {"x-enc": "1"}, bytes(body))
     assert ei.value.reason == "decode"
     assert "response decode failed" in str(ei.value)
+
+
+def test_decode_truncated_deflate_stream_is_decode_reason() -> None:
+    """PR #384 review: a deflate stream cut before its end marker still inflates to a
+    complete JSON document (sync-flushed, never finished) — zlib returns it silently;
+    the browser's DecompressionStream errors. It must be a decode error."""
+    payload = {"data": [{"id": "kw9j9"}], "meta": {"page": 1}}
+    deflater = zlib.compressobj(wbits=-15)
+    cut = deflater.compress(json.dumps(payload).encode())
+    cut += deflater.flush(zlib.Z_SYNC_FLUSH)  # every byte out, no final block
+    assert json.loads(zlib.decompressobj(-15).decompress(cut)) == payload
+    iv = os.urandom(12)
+    body = iv + AESGCM(KEY.encode()).encrypt(iv, cut, None)
+
+    with pytest.raises(VrfSignerError) as ei:
+        _protection().decode(200, {"x-enc": "1"}, body)
+    assert ei.value.reason == "decode"
+
+
+class _EndlessJobs:
+    """A QuickJS context whose promise job queue never empties; each job costs 1 s."""
+
+    def __init__(self, clock: list[float]) -> None:
+        self.clock = clock
+        self.jobs = 0
+
+    def execute_pending_job(self) -> bool:
+        self.jobs += 1
+        self.clock[0] += 1.0
+        return True
+
+
+def test_job_drain_stops_at_the_cumulative_time_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PR #384 review: the engine time limit is per job, so only the job COUNT bounded
+    a drain (100k jobs x 5 s on the one shared JS thread). The drain now stops once its
+    wall-clock deadline passes, long before the count cap."""
+    clock = [1000.0]
+    monkeypatch.setattr(mangafire_vrf.time, "monotonic", lambda: clock[0])
+    ctx = _EndlessJobs(clock)
+
+    with pytest.raises(RuntimeError, match="time budget"):
+        mangafire_vrf._drain_jobs(ctx, clock[0] + mangafire_vrf._CALL_BUDGET_S)
+
+    assert ctx.jobs == int(mangafire_vrf._CALL_BUDGET_S) + 1
+
+
+def test_run_async_gives_one_call_one_budget_across_its_drains(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = [0.0]
+    monkeypatch.setattr(mangafire_vrf.time, "monotonic", lambda: clock[0])
+
+    class _Ctx(_EndlessJobs):
+        def eval(self, code: str) -> Any:
+            return None
+
+    ctx = _Ctx(clock)
+    with pytest.raises(RuntimeError, match="time budget"):
+        mangafire_vrf._run_async(ctx, "function(){}")
+    assert clock[0] <= mangafire_vrf._CALL_BUDGET_S + 1.0
 
 
 def test_missing_boot_key_leaves_url_unsigned_and_is_not_exposed() -> None:
