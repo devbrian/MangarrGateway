@@ -107,6 +107,46 @@ def test_forward_devtools_names_socket_by_pid_and_returns_port() -> None:
     ]
 
 
+def test_forward_devtools_defaults_to_an_adb_assigned_port_per_forward() -> None:
+    """mangadot-placeholder-pages: the default asks adb for a fresh port (``tcp:0``)
+    and returns the port adb printed — never a fixed port shared across lanes."""
+    runner = FakeRunner(stdout_for={"forward": b"40123\n"})
+    dev = AdbDevice("redroid-kagane:5555", runner=runner)
+
+    port = dev.forward_devtools(4242)
+
+    assert port == 40123
+    assert runner.calls == [
+        [
+            "adb",
+            "-s",
+            "redroid-kagane:5555",
+            "forward",
+            "tcp:0",
+            "localabstract:webview_devtools_remote_4242",
+        ]
+    ]
+
+
+@pytest.mark.parametrize("stdout", [b"", b"\n", b"error: closed\n", b"0\n", b"70000\n"])
+def test_forward_devtools_raises_when_adb_prints_no_usable_port(stdout: bytes) -> None:
+    runner = FakeRunner(stdout_for={"forward": stdout})
+    dev = AdbDevice(runner=runner)
+    with pytest.raises(AdbError):
+        dev.forward_devtools(4242)
+
+
+def test_remove_forward_removes_exactly_the_given_port() -> None:
+    """#275 teardown names the op's own port; ``-s`` stays (adb rejects a serial-less
+    ``forward`` once several devices are attached)."""
+    runner = FakeRunner()
+    dev = AdbDevice("redroid:5555", runner=runner)
+    dev.remove_forward(40123)
+    assert runner.calls == [
+        ["adb", "-s", "redroid:5555", "forward", "--remove", "tcp:40123"]
+    ]
+
+
 def test_input_tap_uses_device_pixels() -> None:
     runner = FakeRunner()
     dev = AdbDevice(runner=runner)
@@ -197,7 +237,9 @@ def test_nonzero_exit_raises_adberror() -> None:
 
 def test_driver_never_issues_adb_root() -> None:
     """Locked invariant: the unrooted driver must NEVER emit `adb root`."""
-    runner = FakeRunner(stdout_for={"pidof": b"4242\n", "exec-out": b"\x89PNG"})
+    runner = FakeRunner(
+        stdout_for={"pidof": b"4242\n", "exec-out": b"\x89PNG", "forward": b"40123\n"}
+    )
     dev = AdbDevice(runner=runner)
 
     dev.connect()
