@@ -120,6 +120,7 @@ class _EvalSolver(Protocol):
         urls: list[str],
         *,
         timeout: float | None = None,  # noqa: ASYNC109 — matches the backend's op-budget kwarg
+        cors: bool = False,
     ) -> list[bytes | None]: ...
 
     def device_session(self) -> AbstractAsyncContextManager[None]:
@@ -332,12 +333,14 @@ class SolverRouter:
         urls: list[str],
         *,
         timeout: float | None = None,  # noqa: ASYNC109 — matches the backend's op-budget kwarg
+        cors: bool = False,
     ) -> list[bytes | None]:
         """Delegate a WebView subresource image fetch to the SOURCE's own lane.
 
         Routes by ``_backend_for(source_key)``, NOT ``_eval_backend``: the page-holder
         lane is comix's warm WebView, and navigating it to another site would
         cold-wipe comix's page (261003-mangaball-webview-images, Refs #378).
+        ``cors`` passes through untouched (kagane-clearance-rejected).
         """
         backend = self._backend_for(source_key)
         if not hasattr(backend, "fetch_images_in_webview"):
@@ -346,7 +349,7 @@ class SolverRouter:
                 "fetch_images_in_webview needs the redroid WebView"
             )
         return await cast("_EvalSolver", backend).fetch_images_in_webview(
-            source_key, page_url, urls, timeout=timeout
+            source_key, page_url, urls, timeout=timeout, cors=cors
         )
 
     def device_session(self) -> AbstractAsyncContextManager[None]:

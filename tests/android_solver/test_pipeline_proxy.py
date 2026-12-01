@@ -152,6 +152,7 @@ def _build_pipeline(
         return {}
 
     monkeypatch.setattr(service, "cdp_call", fake_cdp_call)
+    monkeypatch.setattr(service, "cdp_call_checked", fake_cdp_call)
     monkeypatch.setattr(service, "locate_checkbox", lambda ws, **k: (50, 100))
 
     # Return no token on the FIRST poll so a tap actually fires, then mint — this

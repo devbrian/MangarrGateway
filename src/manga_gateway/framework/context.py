@@ -913,7 +913,11 @@ class SourceContext:
         return await self._retrying()(_attempt)
 
     async def get_bytes_plain_with_headers(
-        self, url: str, *, extra_headers: dict[str, str] | None = None
+        self,
+        url: str,
+        *,
+        extra_headers: dict[str, str] | None = None,
+        limited: bool = False,
     ) -> tuple[bytes, httpx.Headers]:
         """Source-agnostic header-surfacing twin of :meth:`get_bytes_plain`.
 
@@ -935,15 +939,22 @@ class SourceContext:
         metrics rollups for image fetch do not fork. The framework decrypt seam stays
         opted out (D-39): ``self._decrypt`` is NEVER run on this path, identical to
         :meth:`get_bytes_plain`.
+
+        ``limited=True`` (``mangafire-vrf-signer-missing``) gates the call on the
+        source's per-minute limiter like ``get_json`` and labels it
+        ``"get_bytes_limited"`` so image metrics do not absorb it — for API endpoints
+        whose response body is an encrypted envelope the SOURCE decodes using a
+        response header (MangaFire ``/api/v2``: ``x-enc: 1`` + ``x-build``).
         """
+        op = "get_bytes_limited" if limited else "get_bytes_plain"
 
         async def _attempt() -> tuple[bytes, httpx.Headers]:
             try:
                 resp = await self._request_response(
                     url,
                     params=None,
-                    limited=False,
-                    op="get_bytes_plain",
+                    limited=limited,
+                    op=op,
                     extra_headers=extra_headers,
                 )
             except SourceError:

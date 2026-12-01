@@ -3,33 +3,38 @@
 MangaFire (``https://mangafire.to``) rewrote its whole frontend (260706-hgu): it
 dropped the PHP/jQuery server-rendered HTML + AJAX surface (the ``/filter`` HTML, the
 ``/ajax/manga/{slug}/chapter/{lang}`` HTML-in-JSON, the build-hash-tied ``vrf`` token,
-and the per-image piece-shuffle descramble) for a React SPA backed by a **plain
-``GET /api/*`` JSON REST API**. The protected endpoints (``/api/titles``,
-``/api/titles/{hid}/chapters``, ``/api/chapters/{id}``) again require a ``vrf`` query
-token (261101-r4c), minted by the site's own obfuscator-VM signer chunk run in QuickJS
-(``mangafire_vrf.py``), discovered from the homepage at runtime and rebuilt once on a
-403 so a build rotation self-heals. Still **no browser**: every outbound call is a bare
-``ctx.get_json`` / ``ctx.get_bytes`` (SRC-01/SRC-02), all API calls routed through
-``_signed_get_json``.
+and the per-image piece-shuffle descramble) for a React SPA backed by a JSON REST API.
+Every API call is signed with a ``vrf`` query token (261101-r4c) and, since
+``mangafire-vrf-signer-missing``, goes to ``/api/v2`` and comes back as an encrypted
+envelope (``x-enc: 1``). Both halves are the site's OWN axios interceptors run in
+QuickJS (``mangafire_vrf.MangaFireProtection``): the request interceptor turns
+``(path, params)`` into the signed absolute URL, the response interceptor turns the raw
+body back into JSON. The runtime is discovered from the live homepage entry module and
+rebuilt once on a 403 (or when the API's ``x-build`` drifts from the homepage's), so a
+build rotation self-heals. Still **no browser**: every outbound call is a bare ``ctx``
+fetch (SRC-01/SRC-02), all API calls routed through ``_signed_get_json``.
 
-Structurally it is now a MangaDex/atsumaru-class source: a title-only search that
+Structurally it is a MangaDex/atsumaru-class source: a title-only search that
 deep-enumerates each candidate's chapter list, DIRECT newest-chapter mint on recent, and
-a manifest that reads server-minted page URLs verbatim. The four ``Source`` hooks:
+a manifest that reads server-minted page URLs verbatim. The four ``Source`` hooks
+(``/api/v2`` shapes, mangafire-vrf-signer-missing):
 
-* **search** — ``GET /api/titles?keyword=&limit=&page=&vrf=`` →
-  ``{items:[{id,hid,slug,title,…}],meta}`` (TITLE-ONLY) → prune candidates →
-  per-candidate chapter-list fan-out → ``chapter_matches`` filter → slice → GAP-2
-  mint-after-slice.
-* **recent** — ``GET /api/titles?order[chapter_updated_at]=desc&limit=&vrf=`` (the
-  bracket param is required; sent as a params dict) → per-title newest-chapter DIRECT
-  mint.
-* **chapter list** — ``GET /api/titles/{hid}/chapters?language=&limit=200&page=&vrf=``
-  → ``{items:[{id,number,name,createdAt}],meta:{lastPage}}``. Max ``limit`` is 200, so a
-  long series PAGINATES page=1..meta.lastPage (the extra pages fanned out concurrently)
-  for the COMPLETE list (source-onboarding completeness rule). The chapter numeric
-  ``id`` is the resolve unit; ``createdAt`` is a unix-epoch (seconds).
-* **fetch_manifest** — ``GET /api/chapters/{chapterId}?vrf=`` →
-  ``{data:{pages:[{url,width,height}]}}`` — direct ``mfcdnN.xyz`` CDN URLs, NO
+* **search** — ``GET /titles?keyword=&limit=&page=`` → ``{data:[{id,slug,title,…}],
+  meta}`` (TITLE-ONLY; ``id`` is the hash title key, formerly ``hid``) → prune
+  candidates → per-candidate chapter-list fan-out → ``chapter_matches`` filter → slice →
+  GAP-2 mint-after-slice.
+* **recent** — ``GET /titles?order[chapter_updated_at]=desc&limit=`` (``order`` is an
+  object param the bundled axios serializes with brackets) → per-title newest-chapter
+  DIRECT mint.
+* **chapter list** —
+  ``GET /titles/{id}/chapters?language=&limit=200&page=&with_total=1`` →
+  ``{data:[{id,number,name,volume,created_at}],meta:{last_page,has_more}}``. Max
+  ``limit`` is 200 (201 → 422), so a long series PAGINATES page=1..meta.last_page (the
+  extra pages fanned out concurrently) for the COMPLETE list (source-onboarding
+  completeness rule). The chapter hash ``id`` is the resolve unit; ``created_at`` is a
+  unix epoch (seconds).
+* **fetch_manifest** — ``GET /chapters/{chapterId}`` →
+  ``{data:{pages:{items:[{url,width,height}]}}}`` — direct ``mfcdnN.xyz`` CDN URLs, NO
   scramble offset. Each URL is SSRF-allowlisted (SEC-01) and returned clean (no URL
   fragment).
 * **fetch_image** — ``ctx.get_bytes`` of the clean URL with adaptive CDN zone-retry
@@ -49,6 +54,7 @@ malicious ``#`` fragment cannot smuggle a path past the regex.
 from __future__ import annotations
 
 import asyncio
+import logging
 import posixpath
 import re
 from collections.abc import Coroutine
@@ -63,11 +69,20 @@ from ..framework.errors import SourceError
 from ..framework.relevance import _normalize, prune_candidates
 from ..handles.store import ResolutionRecord
 from ..models.search import Release
-from .mangafire_vrf import VrfSigner, find_chunk_url
+from .mangafire_vrf import (
+    MangaFireProtection,
+    VrfSignerError,
+    find_boot_globals,
+    find_entry_url,
+    module_import_urls,
+    parse_entry,
+)
 
 if TYPE_CHECKING:
     from ..framework.context import SourceContext
     from ..models.search import SearchRequest
+
+_log = logging.getLogger("manga_gateway")
 
 # ── SSRF allowlist (host-agnostic; copy the mangaball/weebcentral shape, SEC-01) ──
 # The page-image host is NEVER pinned (it varies per content), so the meaningful
@@ -116,28 +131,39 @@ _PREFERRED_ZONE_ATTR = "_mangafire_preferred_cdn_zone"
 _IMAGE_FETCH_HEADERS = {"Referer": "https://mangafire.to/"}
 
 # ── control-flow constants (mirror atsumaru/weebcentral) ───────────────────────
-# search() requests at most this many title results from /api/titles before pruning.
+# search() requests at most this many title results from /titles before pruning.
 _SEARCH_RESULT_LIMIT = 30
 # search() deep-enumerates at most this many title candidates (GAP-1 lock).
 _DEFAULT_TITLE_CANDIDATES = 5
 # Bounds the per-candidate chapter-list fan-out (search + recent) AND the per-title
-# chapter-list PAGE fan-out (the >200-chapter pagination). The unlimited get_json
-# chapter-list path is bound by this semaphore, not the rate limiter — probe-tuned.
+# chapter-list PAGE fan-out (the >200-chapter pagination). Every API call is ALSO gated
+# by the source rate limiter (``limited=True``); this semaphore caps the parallelism.
 _CHAPTERS_FANOUT_CONCURRENCY = 6
 # recent() bounds the per-title fan-out so a poll never balloons into dozens of GETs.
 _RECENT_TITLE_CAP = 20
 # Default chapter language when the request carries no language filter.
 _DEFAULT_LANGUAGE = "en"
-# Max page size the chapters endpoint accepts (limit=300 → HTTP 422). A long series
-# has meta.lastPage > 1, so the COMPLETE list paginates page=1..lastPage.
+# Max page size the chapters endpoint accepts (limit=201 → HTTP 422 "must not be
+# greater than 200"). A long series has meta.last_page > 1, so the COMPLETE list
+# paginates page=1..last_page.
 _CHAPTER_PAGE_LIMIT = 200
+# Runaway guard for BOTH chapter-list walks (the ``last_page`` fan-out and the
+# sequential ``has_more`` walk used when the API omits ``meta.last_page``,
+# mangafire-vrf-signer-missing) — 100 × 200 = 20k rows, far past any real series.
+# Reaching it is reported as an INCOMPLETE list, never as the feed's end (PR #384
+# review).
+_MAX_CHAPTER_PAGES = 100
+# Cap on the signer chunk's transitive static-import graph fetched at (re)build — the
+# live build needs 2 (polyfill + rolldown runtime); the cap bounds a hostile graph.
+_MAX_SIGNER_MODULES = 8
 
 
 def _iso_from_epoch(raw: Any) -> str | None:
-    """Convert a MangaFire ``createdAt`` unix-epoch (SECONDS) → RFC3339 ``date-time``.
+    """Convert a MangaFire chapter unix-epoch (SECONDS) → RFC3339 ``date-time``.
 
-    The new JSON API renders chapter ``createdAt`` as an integer unix epoch in
-    SECONDS (e.g. ``1757308339``), replacing the old ``MMM dd, yyyy`` string. Returns
+    The JSON API renders the chapter date (``/api/v2``: ``created_at``; v1:
+    ``createdAt``) as an integer unix epoch in SECONDS (e.g. ``1757308339``),
+    replacing the old ``MMM dd, yyyy`` string. Returns
     the aware-UTC ISO string, or ``None`` for a missing/unparseable/out-of-range value
     so the caller can fall back to ``now(UTC)`` (the contract's ``publishDate`` is
     required RFC3339).
@@ -216,12 +242,12 @@ class MangaFireSource(Source):
     """MangaFire (mangafire.to) — plain JSON API, title→chapter fan-out (260706-hgu).
 
     A MangaDex/atsumaru-class source since the site's React-SPA rewrite: a title-only
-    ``/api/titles`` search deep-enumerates each candidate's
-    ``/api/titles/{hid}/chapters`` feed (paginating past the 200-cap), recent the newest
-    chapter DIRECT, and ``/api/chapters/{id}`` yields server-minted CDN page URLs. Every
-    API call is vrf-signed via ``_signed_get_json`` (261101-r4c). Zero networking glue —
-    every outbound call is ``ctx.get_json`` / ``ctx.get_bytes`` (SRC-01/SRC-02). See
-    the module docstring for the per-hook map.
+    ``/titles`` search deep-enumerates each candidate's ``/titles/{id}/chapters`` feed
+    (paginating past the 200-cap), recent the newest chapter DIRECT, and
+    ``/chapters/{id}`` yields server-minted CDN page URLs. Every API call is signed and
+    decoded by the site's own interceptors via ``_signed_get_json`` (261101-r4c,
+    mangafire-vrf-signer-missing). Zero networking glue — every outbound call is a
+    ``ctx`` fetch (SRC-01/SRC-02). See the module docstring for the per-hook map.
     """
 
     key = "mangafire"
@@ -278,10 +304,10 @@ class MangaFireSource(Source):
 
     def __init__(self) -> None:
         super().__init__()
-        # 261101-r4c: the source is a registry singleton, so the vrf signer is
+        # 261101-r4c: the source is a registry singleton, so the protection runtime is
         # process-wide and built once; the lock makes the lazy build single-flight
         # under the search/chapter fan-out.
-        self._signer: VrfSigner | None = None
+        self._signer: MangaFireProtection | None = None
         self._signer_lock = asyncio.Lock()
 
     # ─────────────────────────────── search ──────────────────────────────────
@@ -289,7 +315,7 @@ class MangaFireSource(Source):
     async def search(self, req: SearchRequest, ctx: SourceContext) -> list[Release]:
         """Keyword search → per-chapter Releases (SRCH-01..07).
 
-        Two-call flow (mirrors atsumaru's GAP-1 lock): ``GET /api/titles?keyword=`` is
+        Two-call flow (mirrors atsumaru's GAP-1 lock): ``GET /titles?keyword=`` is
         TITLE-ONLY, so ``search`` deep-enumerates the first
         ``_DEFAULT_TITLE_CANDIDATES`` (relevance-pruned) candidates via a chapter fanout
         (paginating past the 200-cap for the COMPLETE feed). For each candidate the feed
@@ -314,7 +340,7 @@ class MangaFireSource(Source):
             )
 
         # Layer 1 (D-01): cache the title→pruned-candidate resolution so a repeat
-        # chapter search on the same (query, languages) skips the /api/titles fetch.
+        # chapter search on the same (query, languages) skips the /titles fetch.
         candidates: list[dict[str, Any]] = await ctx.cached_resolve(
             ctx.cached_resolve_key(_normalize(query), req.languages or []),
             _resolve_fn,
@@ -322,15 +348,13 @@ class MangaFireSource(Source):
         ctx.candidates_enumerated = len(candidates)
         sem = asyncio.Semaphore(_CHAPTERS_FANOUT_CONCURRENCY)
 
-        async def _fetch_candidate(
-            hid: str, title_id: str, manga_title: str
-        ) -> list[Release]:
+        async def _fetch_candidate(hid: str, manga_title: str) -> list[Release]:
             # Layer 2 (CACHE-02/03): cache the UNFILTERED per-candidate chapter list.
             # The semaphore + the GET live INSIDE ``_enum_fn`` so a cache HIT acquires
             # no fan-out slot.
             async def _enum_fn() -> Enumeration:
                 async with sem:
-                    rows = await self._chapter_list(hid, lang, ctx)
+                    rows, complete = await self._chapter_list(hid, lang, ctx)
                 return Enumeration(
                     items=rows,
                     chapter_numbers=tuple(
@@ -339,7 +363,10 @@ class MangaFireSource(Source):
                         if isinstance(c, dict)
                         and (d := self._parse_decimal(c.get("number"))) is not None
                     ),
-                    exhausted=True,  # the chapter-list endpoint is the COMPLETE feed
+                    # The chapter-list endpoint is the COMPLETE feed — unless the
+                    # runaway page cap cut it short (PR #384 review): a capped list
+                    # is a partial window, never recorded as the end of the feed.
+                    exhausted=complete,
                     requested_limit=per_candidate_limit,
                 )
 
@@ -353,7 +380,6 @@ class MangaFireSource(Source):
             return self._chapters_to_releases(
                 enum.items,
                 hid,
-                title_id,
                 manga_title,
                 lang,
                 per_candidate_limit,
@@ -363,12 +389,11 @@ class MangaFireSource(Source):
 
         tasks: list[Coroutine[Any, Any, list[Release]]] = []
         for title in candidates:
-            hid = title.get("hid")
+            hid = self._title_key(title)
             if not hid:
                 continue
-            title_id = str(title.get("id") or "")
             manga_title = str(title.get("title") or "Unknown")
-            tasks.append(_fetch_candidate(str(hid), title_id, manga_title))
+            tasks.append(_fetch_candidate(hid, manga_title))
 
         # gather (not TaskGroup): re-raise the FIRST child SourceError UNCHANGED so
         # fanout.py classifies it as the source's own failure (mirror atsumaru).
@@ -382,7 +407,6 @@ class MangaFireSource(Source):
         self,
         chapters: list[Any],
         hid: str,
-        title_id: str,
         manga_title: str,
         lang: str,
         limit: int,
@@ -407,7 +431,7 @@ class MangaFireSource(Source):
             rows.append(chapter)
         releases: list[Release] = []
         for chapter in rows[:limit]:  # mint AFTER slice (newest-first preserved)
-            rel = self._to_release(hid, title_id, manga_title, lang, chapter, ctx)
+            rel = self._to_release(hid, manga_title, lang, chapter, ctx)
             if rel is not None:
                 releases.append(rel)
         return releases
@@ -424,10 +448,11 @@ class MangaFireSource(Source):
     ) -> list[Release]:
         """Newest-updated titles → DIRECT newest-chapter releases (RCNT-01/02).
 
-        GETs ``/api/titles?order[chapter_updated_at]=desc&limit=`` (the bracket param is
-        required — a plain ``sort=`` is silently ignored; sent vrf-signed as a params
-        dict, 261101-r4c), then fans out PER TITLE under a bounded semaphore and mints
-        the NEWEST chapter DIRECT (the chapter id is always present, no ``:DEFERRED``).
+        GETs ``/titles?order[chapter_updated_at]=desc&limit=`` (the bracket param is
+        required — a plain ``sort=`` is silently ignored; ``order`` travels as an object
+        the signer's axios serializes, mangafire-vrf-signer-missing), then fans out PER
+        TITLE under a bounded semaphore and mints the NEWEST chapter DIRECT (the chapter
+        id is always present, no ``:DEFERRED``).
 
         Recent fetches ONLY page 1 of each title's chapter list
         (``_chapters_page(hid, lang, 1)``): the newest chapter is page-1 row 0 in the
@@ -443,29 +468,26 @@ class MangaFireSource(Source):
         titles = await self._recent_titles(bound, ctx)
         sem = asyncio.Semaphore(_CHAPTERS_FANOUT_CONCURRENCY)
 
-        async def _newest_release(
-            hid: str, title_id: str, manga_title: str
-        ) -> Release | None:
+        async def _newest_release(hid: str, manga_title: str) -> Release | None:
             # Page 1 ONLY — newest chapter is row 0 (newest-first); never paginate the
             # whole history for a single row (unlike search's _chapter_list).
             async with sem:
-                rows, _ = await self._chapters_page(hid, lang, 1, ctx)
+                rows, _, _ = await self._chapters_page(hid, lang, 1, ctx)
             newest = next(
                 (r for r in rows if isinstance(r, dict) and r.get("id") is not None),
                 None,
             )
             if newest is None:
                 return None
-            return self._to_release(hid, title_id, manga_title, lang, newest, ctx)
+            return self._to_release(hid, manga_title, lang, newest, ctx)
 
         tasks: list[Coroutine[Any, Any, Release | None]] = []
         for title in titles[:bound]:
-            hid = title.get("hid")
+            hid = self._title_key(title)
             if not hid:
                 continue
-            title_id = str(title.get("id") or "")
             manga_title = str(title.get("title") or "Unknown")
-            tasks.append(_newest_release(str(hid), title_id, manga_title))
+            tasks.append(_newest_release(hid, manga_title))
 
         results = await asyncio.gather(*tasks)
         return [rel for rel in results if rel is not None]
@@ -475,9 +497,9 @@ class MangaFireSource(Source):
     async def fetch_manifest(self, chapter_id: str, ctx: SourceContext) -> list[str]:
         """Resolve a chapter id → ordered SSRF-allowlisted page URLs (PKG-01/R6).
 
-        ``chapter_id`` is the numeric chapter id (the ``/api/chapters/{id}`` key) minted
-        by search/recent. GETs ``/api/chapters/{id}`` → ``{data:{pages:[{url,width,
-        height}]}}``, reads the per-page CDN URLs VERBATIM (array order = page order),
+        ``chapter_id`` is the chapter id (the ``/chapters/{id}`` key) minted by
+        search/recent. GETs ``/chapters/{id}`` → ``{data:{pages:{items:[{url,width,
+        height}]}}}``, reads the per-page CDN URLs VERBATIM (array order = page order),
         strips any fragment, and SSRF-allowlists each (a non-allowlisted URL raises
         ``source_unavailable`` pre-fetch — SEC-01). The new API carries NO scramble
         offset, so URLs are returned CLEAN (no URL fragment). The page count is
@@ -601,149 +623,283 @@ class MangaFireSource(Source):
             status=403,
         ) from last_403
 
-    # ─────────────────────────── data access (plain JSON) ─────────────────────
+    # ───────────────────────── data access (signed /api/v2) ───────────────────
 
     async def _get_signer(
-        self, ctx: SourceContext, stale: VrfSigner | None = None
-    ) -> VrfSigner:
-        """The shared vrf signer, (re)built from the homepage's chunk (261101-r4c).
+        self, ctx: SourceContext, stale: MangaFireProtection | None = None
+    ) -> MangaFireProtection:
+        """The shared protection runtime, (re)built from the LIVE homepage.
 
-        Rebuilds only when unset or still the ``stale`` instance a caller saw 403, so a
-        burst of concurrent 403s rebuilds exactly once.
+        mangafire-vrf-signer-missing: discovery follows the page the way a browser
+        does — homepage → ``<script type="module">`` entry → the entry's interceptor
+        wiring → the signer module + its static imports (all SSRF-pinned to the static
+        CDN) — instead of a file-name regex or a global, so an asset-path / chunk-name /
+        export-alias rotation self-heals. Rebuilds only when unset or still the
+        ``stale`` instance a caller saw fail, so a burst of concurrent 403s rebuilds
+        exactly once (261101-r4c).
         """
         async with self._signer_lock:
-            if self._signer is None or self._signer is stale:
+            # ``retired`` (PR #384 review, round 2): a runtime a call left mid-flight
+            # is replaced on the SAME single-flight path as a 403 / stale rebuild.
+            if self._signer is None or self._signer is stale or self._signer.retired:
                 # Same host as the API → counts against its limiter.
-                html = await ctx.get_bytes(f"{self.base_url}/", limited=True)
-                url = find_chunk_url(html.decode("utf-8", "replace"))
-                if url is None:
-                    raise SourceError(
-                        "source_unavailable",
-                        "mangafire vrf signer chunk not found on homepage",
+                raw = await ctx.get_bytes(f"{self.base_url}/", limited=True)
+                html = raw.decode("utf-8", "replace")
+                entry_url = find_entry_url(html)
+                if entry_url is None:
+                    raise VrfSignerError(
+                        "no_chunk", "homepage has no static-CDN module entry script"
                     )
-                js = await ctx.get_bytes(url)
+                entry_js = (await ctx.get_bytes(entry_url)).decode("utf-8", "replace")
+                ref = parse_entry(entry_url, entry_js)
+                modules = await self._fetch_modules(ref.module_url, ctx)
                 self._signer = await asyncio.to_thread(
-                    VrfSigner, js.decode("utf-8", "replace")
+                    MangaFireProtection, ref, modules, find_boot_globals(html)
                 )
             return self._signer
+
+    async def _fetch_modules(self, root_url: str, ctx: SourceContext) -> dict[str, str]:
+        """The signer module plus its transitive static imports, bounded.
+
+        Every URL comes out of :func:`module_import_urls` already pinned to the static
+        CDN asset shape (SSRF); the walk is capped so a hostile import graph cannot fan
+        out unbounded fetches.
+        """
+        modules: dict[str, str] = {}
+        todo = [root_url]
+        while todo:
+            url = todo.pop()
+            if url in modules:
+                continue
+            if len(modules) >= _MAX_SIGNER_MODULES:
+                raise VrfSignerError(
+                    "not_exposed", f"signer import graph exceeds {_MAX_SIGNER_MODULES}"
+                )
+            js = (await ctx.get_bytes(url)).decode("utf-8", "replace")
+            modules[url] = js
+            todo.extend(module_import_urls(url, js))
+        return modules
+
+    def _drop_signer_if(self, signer: MangaFireProtection) -> None:
+        """Forget ``signer`` (if still current) so the next call rebuilds it."""
+        if self._signer is signer:
+            self._signer = None
 
     async def _signed_get_json(
         self, path: str, params: dict[str, Any], ctx: SourceContext
     ) -> dict[str, Any]:
-        """Every protected API call: GET ``/api{path}`` + ``vrf`` (261101-r4c).
+        """Every protected API call, through the site's own interceptors.
 
-        ``path`` is relative to ``/api``; ``params`` is the exact query dict — the
-        signer and httpx consume the same dict. A 403 (WR-07: branch on status, never
-        the message) drops the signer and rebuilds it ONCE, then retries ONCE — covers
-        a chunk build rotation / token-scheme refresh; a second failure propagates.
+        ``path`` is relative to the discovered API base (``/api/v2``); ``params`` is the
+        query dict the site's request interceptor serializes + signs into an absolute
+        URL (mangafire-vrf-signer-missing). The raw response (+ headers: ``x-enc``) is
+        handed to the site's response interceptor, which decrypts + inflates it. A 403
+        (WR-07: branch on status, never the message) drops the runtime and rebuilds it
+        ONCE, then retries ONCE — a build rotation / key refresh; a 403 on the FRESH
+        runtime surfaces as the distinct ``rejected`` reason. An ``x-build`` header that
+        differs from the homepage's build marks the runtime stale (the SPA reloads on
+        the same signal) so the NEXT call rebuilds.
+
+        PR #384 review: a 200 the runtime cannot DECODE is the same staleness seen from
+        the response side (a rotated build can keep accepting the old token while
+        encrypting under its new key), so it takes the same recovery — rebuild ONCE,
+        retry ONCE. The build comparison runs BEFORE the decode, so a decode error can
+        no longer skip it and leave the stale runtime in place for the next call. A
+        decode failure on the FRESH runtime surfaces as ``decode``. A runtime RETIRED
+        by an unsettled sign/decode (budget, engine timeout — round 2) is replaced
+        the same way: rebuild once, retry once.
         """
         signer = await self._get_signer(ctx)
+        undecodable = False
 
-        async def _call(s: VrfSigner) -> dict[str, Any]:
-            vrf = await asyncio.to_thread(s.sign, path, params)
-            return await ctx.get_json(f"{self.base_url}/api{path}", **params, vrf=vrf)
+        async def _call(s: MangaFireProtection) -> dict[str, Any]:
+            nonlocal undecodable
+            url = await asyncio.to_thread(s.sign, path, params)
+            body, headers = await ctx.get_bytes_plain_with_headers(url, limited=True)
+            served_build = headers.get("x-build")
+            if s.build and served_build and served_build != s.build:
+                self._drop_signer_if(s)
+            try:
+                data = await asyncio.to_thread(
+                    s.decode, 200, dict(headers.items()), body
+                )
+            except VrfSignerError:
+                undecodable = True
+                raise
+            if not isinstance(data, dict):
+                raise VrfSignerError(
+                    "decode",
+                    f"{path}: expected a JSON object, got {type(data).__name__}",
+                )
+            return data
 
         try:
             return await _call(signer)
         except SourceError as exc:
+            # ``runtime_retired`` is carried by THIS attempt's own sign/decode failure
+            # (PR #384 review, round 3) — never read off the shared runtime, whose
+            # flag another request may have set while this one's GET was in flight.
+            if (
+                exc.status != 403
+                and not undecodable
+                and not getattr(exc, "runtime_retired", False)
+            ):
+                raise
+        # ``stale=signer`` keeps the identity check: a concurrent caller's FRESH
+        # runtime is reused, never dropped (261101-r4c).
+        fresh = await self._get_signer(ctx, stale=signer)
+        try:
+            return await _call(fresh)
+        except SourceError as exc:
             if exc.status != 403:
                 raise
-        return await _call(await self._get_signer(ctx, stale=signer))
+            raise VrfSignerError(
+                "rejected",
+                f"{path}: HTTP 403 again after rebuilding the signer "
+                f"(build {fresh.build or '?'}, chunk {fresh.ref.module_url})",
+                status=403,
+            ) from exc
+
+    @staticmethod
+    def _rows(body: dict[str, Any]) -> list[dict[str, Any]]:
+        """The list payload of a ``/api/v2`` collection (``data``; v1 ``items``)."""
+        raw = body.get("data")
+        if not isinstance(raw, list):
+            raw = body.get("items")
+        return (
+            [it for it in raw if isinstance(it, dict)] if isinstance(raw, list) else []
+        )
+
+    @staticmethod
+    def _title_key(title: dict[str, Any]) -> str:
+        """The title key for ``/titles/{key}/chapters`` + the guid/``ids`` segment.
+
+        ``/api/v2`` titles carry the hash key as ``id`` (``kw9j9``); the v1 shape had a
+        numeric ``id`` plus the hash as ``hid`` — prefer ``hid`` when present so a v1
+        row never sends the wrong key (mangafire-vrf-signer-missing).
+        """
+        key = title.get("hid") or title.get("id")
+        return str(key) if key not in (None, "") else ""
 
     async def _search_titles(
         self, query: str, limit: int, ctx: SourceContext
     ) -> list[dict[str, Any]]:
-        """GET ``/api/titles?keyword=&limit=&page=1`` → the ``items`` title list.
+        """GET ``/titles?keyword=&limit=&page=1`` → the title rows.
 
-        TITLE-ONLY (each item is a series ``{id,hid,slug,title,…}``, not a chapter); the
-        chapter-list key is ``hid``. Returns ``[]`` for a missing/malformed ``items``.
+        TITLE-ONLY (each row is a series ``{id,slug,title,…}``, not a chapter). Returns
+        ``[]`` for a missing/malformed ``data``.
         """
         body = await self._signed_get_json(
             "/titles", {"keyword": query, "limit": limit, "page": 1}, ctx
         )
-        items = body.get("items")
-        return (
-            [it for it in items if isinstance(it, dict)]
-            if isinstance(items, list)
-            else []
-        )
+        return self._rows(body)
 
     async def _recent_titles(
         self, limit: int, ctx: SourceContext
     ) -> list[dict[str, Any]]:
-        """GET ``/api/titles?order[chapter_updated_at]=desc&limit=`` → newest titles.
+        """GET ``/titles?order[chapter_updated_at]=desc&limit=`` → newest titles.
 
         The ``order[...]`` bracket param is still REQUIRED (a plain ``sort=`` is
-        silently ignored); it now travels as a params dict that both the vrf signer and
-        httpx consume (261101-r4c) — httpx percent-encodes the brackets exactly as
-        ``urlencode`` did. Returns ``[]`` for a malformed body.
+        silently ignored); it travels as the SPA sends it — an ``order`` OBJECT that the
+        signer's bundled axios serializes to ``order[chapter_updated_at]=desc`` (so the
+        signed string matches what the API verifies). Returns ``[]`` for a malformed
+        body.
         """
         body = await self._signed_get_json(
-            "/titles", {"order[chapter_updated_at]": "desc", "limit": limit}, ctx
+            "/titles", {"order": {"chapter_updated_at": "desc"}, "limit": limit}, ctx
         )
-        items = body.get("items")
-        return (
-            [it for it in items if isinstance(it, dict)]
-            if isinstance(items, list)
-            else []
-        )
+        return self._rows(body)
 
     async def _chapter_list(
         self, hid: str, lang: str, ctx: SourceContext
-    ) -> list[dict[str, Any]]:
+    ) -> tuple[list[dict[str, Any]], bool]:
         """GET the COMPLETE per-title chapter list, paginating past the 200-cap.
 
-        ``GET /api/titles/{hid}/chapters?language=&limit=200&page=`` → ``{items,meta}``.
-        The endpoint caps ``limit`` at 200, so a long series has ``meta.lastPage > 1``;
-        for the COMPLETE list (source-onboarding completeness rule) the extra pages
-        2..lastPage are fetched concurrently (bounded semaphore) and concatenated in
-        page order — which preserves the endpoint's newest-first (number desc) ordering.
+        ``GET /titles/{id}/chapters?language=&limit=200&page=&with_total=1`` →
+        ``{data,meta}``. The endpoint caps ``limit`` at 200, so a long series has
+        ``meta.last_page > 1``; for the COMPLETE list (source-onboarding completeness
+        rule) the extra pages 2..last_page are fetched concurrently (bounded semaphore)
+        and concatenated in page order — which preserves the endpoint's newest-first
+        (number desc) ordering. If the API omits ``last_page`` but says ``has_more``,
+        pages are walked sequentially.
+
+        Returns ``(rows, complete)``. Both walks are bounded by ``_MAX_CHAPTER_PAGES``
+        — a guard against a runaway ``last_page`` / a ``has_more`` that never clears,
+        not a product limit. ``complete`` is ``False`` when that guard, rather than the
+        feed's own end, stopped the walk (PR #384 review): the caller must not record
+        the rows as the whole feed.
         """
-        first_items, last_page = await self._chapters_page(hid, lang, 1, ctx)
+        first_items, last_page, has_more = await self._chapters_page(hid, lang, 1, ctx)
         items = list(first_items)
+        if last_page is None:
+            page = 1
+            while has_more and page < _MAX_CHAPTER_PAGES:
+                page += 1
+                page_items, _, has_more = await self._chapters_page(
+                    hid, lang, page, ctx
+                )
+                if not page_items:
+                    has_more = False  # an empty page IS the end of the feed
+                    break
+                items.extend(page_items)
+            return items, self._feed_complete(hid, capped=has_more)
         if last_page <= 1:
-            return items
+            return items, True
         sem = asyncio.Semaphore(_CHAPTERS_FANOUT_CONCURRENCY)
 
         async def _page(page: int) -> list[dict[str, Any]]:
             async with sem:
-                page_items, _ = await self._chapters_page(hid, lang, page, ctx)
+                page_items, _, _ = await self._chapters_page(hid, lang, page, ctx)
             return page_items
 
-        rest = await asyncio.gather(*[_page(p) for p in range(2, last_page + 1)])
+        last = min(last_page, _MAX_CHAPTER_PAGES)
+        rest = await asyncio.gather(*[_page(p) for p in range(2, last + 1)])
         for page_items in rest:
             items.extend(page_items)
-        return items
+        return items, self._feed_complete(hid, capped=last_page > _MAX_CHAPTER_PAGES)
+
+    @staticmethod
+    def _feed_complete(hid: str, *, capped: bool) -> bool:
+        """``not capped``, logging the (never yet observed) runaway-cap stop."""
+        if capped:
+            _log.warning(
+                "mangafire chapter feed for %s stopped at the %d-page safety cap; "
+                "the list is INCOMPLETE and is not recorded as exhausted",
+                hid,
+                _MAX_CHAPTER_PAGES,
+            )
+        return not capped
 
     async def _chapters_page(
         self, hid: str, lang: str, page: int, ctx: SourceContext
-    ) -> tuple[list[dict[str, Any]], int]:
-        """One chapters page → ``(items, meta.lastPage)`` (``lastPage`` floors to 1)."""
+    ) -> tuple[list[dict[str, Any]], int | None, bool]:
+        """One chapters page → ``(rows, meta.last_page or None, meta.has_more)``."""
         body = await self._signed_get_json(
             f"/titles/{hid}/chapters",
-            {"language": lang, "limit": _CHAPTER_PAGE_LIMIT, "page": page},
+            {
+                "language": lang,
+                "limit": _CHAPTER_PAGE_LIMIT,
+                "page": page,
+                "with_total": 1,
+            },
             ctx,
         )
-        raw_items = body.get("items")
-        items = (
-            [it for it in raw_items if isinstance(it, dict)]
-            if isinstance(raw_items, list)
-            else []
-        )
         meta = body.get("meta")
-        last_page = (
-            self._parse_int(meta.get("lastPage")) if isinstance(meta, dict) else None
-        )
-        return items, last_page or 1
+        meta = meta if isinstance(meta, dict) else {}
+        last_page = self._parse_int(meta.get("last_page", meta.get("lastPage")))
+        return self._rows(body), last_page, bool(meta.get("has_more"))
 
     async def _chapter_pages(self, chapter_id: str, ctx: SourceContext) -> list[Any]:
-        """GET ``/api/chapters/{id}`` → the raw ``data.pages`` list (``[{url,…}]``).
+        """GET ``/chapters/{id}`` → the raw page list (``data.pages.items``).
 
-        Raises ``source_unavailable`` when ``data``/``pages`` is missing or empty.
+        Also accepts the v1 shape (``data.pages`` as a bare list). Raises
+        ``source_unavailable`` when the page list is missing or empty.
         """
         body = await self._signed_get_json(f"/chapters/{chapter_id}", {}, ctx)
         data = body.get("data")
         pages = data.get("pages") if isinstance(data, dict) else None
+        if isinstance(pages, dict):
+            pages = pages.get("items")
         if not isinstance(pages, list) or not pages:
             raise SourceError(
                 "source_unavailable",
@@ -768,7 +924,6 @@ class MangaFireSource(Source):
     def _to_release(
         self,
         hid: str,
-        title_id: str,
         manga_title: str,
         lang: str,
         chapter: dict[str, Any],
@@ -776,18 +931,18 @@ class MangaFireSource(Source):
     ) -> Release | None:
         """Mint one Release from a single chapter row (D-08).
 
-        The chapter numeric ``id`` is the resolve unit (the ``/api/chapters/{id}`` key)
-        AND is folded into the guid tail so chapters with a blank ``number`` (ch_str
-        ``"?"``) don't collide and get silently deduped by Mangarr (issue #219).
+        The chapter ``id`` is the resolve unit (the ``/chapters/{id}`` key) AND is
+        folded into the guid tail so chapters with a blank ``number`` (ch_str ``"?"``)
+        don't collide and get silently deduped by Mangarr (issue #219). The v2 row
+        carries ``created_at`` (v1: ``createdAt``), both unix-epoch seconds.
         """
         chapter_id = chapter.get("id")
         if chapter_id is None:
             return None
         chapter_id = str(chapter_id)
         chapter_number = self._parse_decimal(chapter.get("number"))
-        publish_date = (
-            _iso_from_epoch(chapter.get("createdAt")) or datetime.now(UTC).isoformat()
-        )
+        created = chapter.get("created_at", chapter.get("createdAt"))
+        publish_date = _iso_from_epoch(created) or datetime.now(UTC).isoformat()
         ch_str = (
             format(chapter_number.normalize(), "f")
             if chapter_number is not None
@@ -799,7 +954,7 @@ class MangaFireSource(Source):
         handle = ctx.handle_store.mint(
             ResolutionRecord(
                 source_key=self.key,
-                chapter_id=chapter_id,  # the numeric chapter id is the resolve unit
+                chapter_id=chapter_id,  # the chapter id (v2: hash key) resolves it
                 language=lang,
                 title=title,
                 manga_title=manga_title,
@@ -821,7 +976,9 @@ class MangaFireSource(Source):
             language=lang,
             scanlation_group=None,
             page_count=None,
-            ids={"mangafireHid": hid, "mangafireTitleId": title_id},
+            # v2 has ONE (hash) title key; the numeric ``mangafireTitleId`` is gone
+            # with the v1 API (mangafire-vrf-signer-missing).
+            ids={"mangafireHid": hid},
         )
 
     @staticmethod

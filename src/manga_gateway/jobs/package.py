@@ -107,6 +107,30 @@ def is_valid_image(content: bytes) -> bool:
         return False
 
 
+def page_sha256(content: bytes) -> str:
+    """Lowercase SHA-256 hex digest of a fetched page (``mangadot-placeholder-pages``).
+
+    Compared by the engine against a source's declared ``placeholder_image_sha256``
+    (only when that set is non-empty) and offloaded via ``asyncio.to_thread`` like
+    :func:`is_valid_image`, so hashing a multi-MB page never stalls the event loop.
+    """
+    return hashlib.sha256(content).hexdigest()
+
+
+def pages_all_identical(pages: list[tuple[str, bytes]]) -> bool:
+    """True iff there are >= 2 pages and EVERY page's bytes equal the first's.
+
+    ``mangadot-placeholder-pages`` guard part 2: one static image answered for every
+    page URL is the shape of an upstream placeholder, not a chapter. A single page is
+    never judged (``False``). Plain byte equality — real pages differ in length, so the
+    comparison short-circuits on the first mismatch without hashing anything.
+    """
+    if len(pages) < 2:
+        return False
+    first = pages[0][1]
+    return all(content == first for _, content in pages[1:])
+
+
 # Head bytes sniffed/previewed when a page fails ``is_valid_image`` (#238).
 _SNIFF_HEAD_LEN = 48
 

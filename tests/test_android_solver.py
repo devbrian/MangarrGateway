@@ -2660,6 +2660,33 @@ async def test_fetch_images_body_carries_target_when_adb_target_set() -> None:
     assert "proxy" not in body
 
 
+@respx.mock
+@pytest.mark.asyncio
+async def test_fetch_images_cors_rides_the_body_only_when_requested() -> None:
+    """kagane-clearance-rejected: ``cors=True`` → ``"cors": true`` on the wire.
+
+    The default body stays byte-identical (pinned by
+    ``test_fetch_images_posts_contract_and_aligns_results``), so a sidecar that
+    predates the flag never sees it from mangaball.
+    """
+    route = respx.post(f"{_SIDECAR}/fetch-images").mock(
+        return_value=httpx.Response(200, json={"results": []})
+    )
+    solver = _solver()
+    try:
+        await solver.fetch_images_in_webview(
+            "kagane", _MB_PAGE, _MB_URLS[:1], cors=True
+        )
+        await solver.fetch_images_in_webview(
+            "kagane", _MB_PAGE, _MB_URLS[:1], cors=False
+        )
+    finally:
+        await solver.aclose()
+    bodies = [json.loads(c.request.content) for c in route.calls]
+    assert bodies[0]["cors"] is True
+    assert "cors" not in bodies[1]
+
+
 @pytest.mark.asyncio
 async def test_fetch_images_without_base_url_raises() -> None:
     solver = _solver(base_url=None)

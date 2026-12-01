@@ -48,6 +48,8 @@ from .package import (
     compute_output_path,
     describe_non_image,
     is_valid_image,
+    page_sha256,
+    pages_all_identical,
     write_cbt,
     write_cbz,
     write_folder,
@@ -320,6 +322,20 @@ class JobEngine:
         job.download_started_at = _now_iso()
         await self._transition(job, JobStatus.DOWNLOADING)
         pages = await self._fetch_all_pages(job, source, ctx, manifest)
+        # debug ``mangadot-placeholder-pages`` (guard part 2): every page byte-identical
+        # is one static substitute answered for every page URL — a placeholder variant
+        # whose digest is not (yet) in ``placeholder_image_sha256``. Fail loudly instead
+        # of publishing a "completed" CBZ of N copies of it. Opt-in per source via the
+        # ``reject_uniform_pages`` class attr (never named by key here); a single page
+        # is never judged.
+        if getattr(source, "reject_uniform_pages", False) and await asyncio.to_thread(
+            pages_all_identical, pages
+        ):
+            raise SourceError(
+                "source_unavailable",
+                f"all {len(pages)} pages are byte-identical — the source served one "
+                "placeholder image for every page, not the chapter",
+            )
 
         # archiving → package to the requested format, atomic publish (D-26).
         await self._transition(job, JobStatus.ARCHIVING)
@@ -420,6 +436,12 @@ class JobEngine:
     ) -> list[tuple[str, bytes]]:
         sem = asyncio.Semaphore(self._settings.image_fetch_concurrency)
         results: list[tuple[str, bytes] | None] = [None] * len(manifest)
+        # debug ``mangadot-placeholder-pages`` (guard part 1): the source's declared
+        # known-placeholder digests (class attr, never a source named by key). Empty for
+        # every source that declares none → no hashing at all (byte-for-byte unchanged).
+        placeholder_digests: frozenset[str] = getattr(
+            source, "placeholder_image_sha256", frozenset()
+        )
 
         async def _one(index: int, url: str) -> None:
             # 260628-t5u: the is_valid_image check MUST live inside the retry scope.
@@ -483,6 +505,21 @@ class JobEngine:
                     "source_unavailable",
                     f"page {index + 1} invalid: {describe_non_image(content)}",
                 )
+            # debug ``mangadot-placeholder-pages`` (guard part 1): a KNOWN upstream
+            # placeholder is a perfectly valid image (it passed ``is_valid_image``
+            # above) served with HTTP 200 in place of the page, so nothing else in the
+            # pipeline notices it. Fail the page — and with it the job (D-29 strict) —
+            # instead of packaging it. NOT retried: the substitute is deterministic for
+            # the request identity (mangadot keys it on the User-Agent), so a re-fetch
+            # only re-receives it. An exact digest can never match a legitimate page.
+            if placeholder_digests:
+                digest = await asyncio.to_thread(page_sha256, content)
+                if digest in placeholder_digests:
+                    raise SourceError(
+                        "source_unavailable",
+                        f"page {index + 1} is the source's known placeholder image "
+                        f"(sha256 {digest[:12]}…), not the chapter page",
+                    )
             results[index] = (_page_filename(url), content)
             # Progress lives in the projection only — no per-page SQLite write
             # (RESEARCH Pattern 2 / DL-05).

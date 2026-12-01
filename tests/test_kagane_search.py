@@ -298,6 +298,51 @@ async def test_search_non_matching_language_filtered_out() -> None:
     assert len(_series_url_calls(ctx)) == 0  # filtered before the detail fan-out
 
 
+# kagane-clearance-rejected (found live): "Chainsaw Man" relevance-ranks nine
+# same-titled foreign editions above the English one (row 10).
+_FOREIGN = ["es", "pt-br", "fr", "de", "id", "es-419", "ms", "it", "tl"]
+
+
+@pytest.mark.asyncio
+async def test_search_language_filter_runs_before_the_candidate_cap() -> None:
+    """The wanted-language edition past row 5 must still be enumerated.
+
+    Capping at ``_DEFAULT_TITLE_CANDIDATES`` BEFORE the language filter kept five
+    foreign editions and dropped every one of them → 0 releases for "Chainsaw Man".
+    """
+    content = [
+        _series(series_id=f"s-{lang}", title="Chainsaw Man", lang=lang)
+        for lang in _FOREIGN
+    ] + [_series(series_id="s-en", title="Chainsaw Man", lang="en")]
+    details = {s["series_id"]: [_book(book_id=f"b-{s['series_id']}")] for s in content}
+    ctx = _ctx(content=content, details=details)
+    releases = await KaganeSource().search(
+        SearchRequest(type="manga", query="Chainsaw Man", languages=["en"]), ctx
+    )
+    assert [u for u, _ in _series_url_calls(ctx)] == [f"{_SERIES}/s-en/books"]
+    assert len(releases) == 1
+    assert releases[0].language == "en"
+
+
+@pytest.mark.parametrize(("n_wanted", "expected"), [(4, 4), (5, 5), (6, 5)])
+@pytest.mark.asyncio
+async def test_search_cap_still_applies_after_the_language_filter(
+    n_wanted: int, expected: int
+) -> None:
+    """Boundary: the cap bounds the WANTED-language candidates (cap-1 / cap / cap+1)."""
+    content = [_series(series_id="s-fr", title="Series fr", lang="fr")] + [
+        _series(series_id=f"s{i}", title=f"Series {i}") for i in range(n_wanted)
+    ]
+    details = {s["series_id"]: [_book(book_id=f"b-{s['series_id']}")] for s in content}
+    ctx = _ctx(content=content, details=details)
+    await KaganeSource().search(
+        SearchRequest(type="manga", query="series", languages=["en"]), ctx
+    )
+    called = [u for u, _ in _series_url_calls(ctx)]
+    assert len(called) == expected
+    assert f"{_SERIES}/s-fr/books" not in called
+
+
 @pytest.mark.asyncio
 async def test_search_single_books_page_sends_only_limit() -> None:
     """261101-plw: a series that fits one page → ONE /books GET, no ``before`` key."""

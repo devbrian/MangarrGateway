@@ -66,7 +66,11 @@ permissions:
 
 jobs:
   live-smoke:
-    runs-on: ubuntu-latest
+    # Pinned (not ubuntu-latest): ubuntu-latest moved to 26.04 and Patchright 1.60
+    # has no Chromium build for it ("does not support chromium on ubuntu26.04-x64"),
+    # which failed this job in the browser-install step. Unpin when Patchright
+    # supports 26.04 (PR #384).
+    runs-on: ubuntu-24.04
     # Patchright/Chromium is the default since comix-parallel-engine-probe; this
     # runs the SAME engine production residential deploys use, so CI exercises the
     # real parallel Chromium path (fetch_concurrency inherits the default 3).

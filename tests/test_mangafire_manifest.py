@@ -1,9 +1,10 @@
 """Unit tests for ``MangaFireSource.fetch_manifest`` / ``fetch_image`` — JSON API.
 
-The manifest is a single plain httpx GET (260706-hgu, no browser; vrf-signed since
-261101-r4c):
-``GET /api/chapters/{chapterId}`` → ``{"data":{"pages":[{"url","width","height"}, …]}}``
-— server-minted ``mfcdnN.xyz`` CDN URLs with NO scramble offset. ``fetch_manifest``:
+The manifest is a single plain httpx GET (260706-hgu, no browser), signed + decrypted by
+the site's own axios interceptors (mangafire-vrf-signer-missing):
+``GET /api/v2/chapters/{chapterId}`` →
+``{"data":{"pages":{"items":[{"url","width","height"}, …]}}}`` — server-minted
+``mfcdnN.xyz`` CDN URLs with NO scramble offset. ``fetch_manifest``:
 
 * SSRF-allowlists EVERY page url (fragment stripped first) — raising on the first
   rejection, never a blind fetch (SEC-01);
@@ -28,35 +29,23 @@ from manga_gateway.sources.mangafire import (
     _rewrite_zone,
     _zone_of,
 )
-from tests.test_mangafire_vrf import stub_bootstrap_bytes
+from tests.test_mangafire_vrf import SignedApiCtx
 
-_CHAPTER_ID = "4736538"
+_CHAPTER_ID = "0wdxdye"
 _CDN = "https://o48.mfcdn1.xyz/mf/abcdef0123/h"
 
 
-class _FakeCtx:
-    """Answers ``get_json`` for ``/api/chapters/{id}`` from a canned body; the vrf
-    signer's homepage + chunk bootstrap via ``get_bytes`` (261101-r4c)."""
+class _FakeCtx(SignedApiCtx):
+    """Answers the signed ``/chapters/{id}`` call from a canned body (403 on a bad
+    ``vrf``, AES-GCM-encrypted otherwise — mangafire-vrf-signer-missing)."""
 
     def __init__(self, *, body: Any, expected_pages: int | None = None) -> None:
-        self._body = body
+        super().__init__(lambda path, params: body)
         self.expected_pages = expected_pages
-        self.calls: list[str] = []
-        self.params: list[dict[str, Any]] = []
-
-    async def get_bytes(self, url: str, *, limited: bool = False) -> bytes:
-        return stub_bootstrap_bytes(url)
-
-    async def get_json(self, url: str, **params: Any) -> dict[str, Any]:
-        self.calls.append(url)
-        self.params.append(params)
-        if isinstance(self._body, Exception):
-            raise self._body
-        return self._body
 
 
 def _pages_body(pages: list[dict[str, Any]]) -> dict[str, Any]:
-    return {"data": {"id": _CHAPTER_ID, "number": 700, "pages": pages}}
+    return {"data": {"id": _CHAPTER_ID, "number": 700, "pages": {"items": pages}}}
 
 
 def _page(url: str) -> dict[str, Any]:
@@ -71,11 +60,16 @@ async def test_fetch_manifest_returns_clean_allowlisted_urls() -> None:
     assert urls == [f"{_CDN}/0.jpg", f"{_CDN}/1.webp"]
     # No URL fragment survives from the new API (there is no scramble offset).
     assert all("#" not in u for u in urls)
-    # The manifest is a single GET at /api/chapters/{id}.
-    assert len(ctx.calls) == 1
-    assert ctx.calls[0].endswith(f"/api/chapters/{_CHAPTER_ID}")
-    # 261101-r4c: the protected call carries the signer's vrf as a query param.
-    assert ctx.params[0]["vrf"]
+    # The manifest is a single signed GET at /api/v2/chapters/{id} with no params
+    # (the fake 403s it unless the vrf verifies).
+    assert ctx.api_calls == [(f"/chapters/{_CHAPTER_ID}", {})]
+
+
+@pytest.mark.asyncio
+async def test_fetch_manifest_accepts_v1_bare_page_list() -> None:
+    body = {"data": {"pages": [_page(f"{_CDN}/0.jpg")]}}
+    urls = await MangaFireSource().fetch_manifest(_CHAPTER_ID, _FakeCtx(body=body))  # type: ignore[arg-type]
+    assert urls == [f"{_CDN}/0.jpg"]
 
 
 @pytest.mark.asyncio
@@ -116,6 +110,8 @@ async def test_fetch_manifest_page_missing_url_raises() -> None:
         {"data": None},
         {"data": {}},
         {"data": {"pages": []}},
+        {"data": {"pages": {"items": []}}},
+        {"data": {"pages": {"items": None}}},
         {"data": {"pages": "nope"}},
         {"not": "a data envelope"},
     ],

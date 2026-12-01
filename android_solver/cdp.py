@@ -102,7 +102,11 @@ def _belongs_to_host(cookie: dict[str, Any], host: str) -> bool:
     return host == domain or host.endswith("." + domain)
 
 
-def _recv_result(ws: WebSocketLike, command_id: int) -> dict[str, Any]:
+class CdpCommandError(RuntimeError):
+    """The browser answered a CDP command with an ``error`` frame (it did NOT run)."""
+
+
+def _recv_message(ws: WebSocketLike, command_id: int) -> dict[str, Any]:
     """Read CDP frames until the response matching ``command_id`` arrives."""
     while True:
         raw = ws.recv()
@@ -110,7 +114,12 @@ def _recv_result(ws: WebSocketLike, command_id: int) -> dict[str, Any]:
             raw = raw.decode("utf-8", "replace")
         message = json.loads(raw)
         if message.get("id") == command_id:
-            return cast(dict[str, Any], message.get("result", {}))
+            return cast(dict[str, Any], message)
+
+
+def _recv_result(ws: WebSocketLike, command_id: int) -> dict[str, Any]:
+    """The matching response's ``result`` payload (``{}`` for an ``error`` frame)."""
+    return cast(dict[str, Any], _recv_message(ws, command_id).get("result", {}))
 
 
 def cdp_call(
@@ -130,6 +139,33 @@ def cdp_call(
         request["params"] = params
     ws.send(json.dumps(request))
     return _recv_result(ws, command_id)
+
+
+def cdp_call_checked(
+    ws: WebSocketLike,
+    method: str,
+    params: dict[str, Any] | None = None,
+    *,
+    command_id: int,
+) -> dict[str, Any]:
+    """Like ``cdp_call``, but RAISE :class:`CdpCommandError` on an ``error`` response.
+
+    ``cdp_call`` flattens a rejected command to ``{}`` — indistinguishable from the
+    empty ``result`` of a command that ran. For a command whose only signal IS that it
+    ran (``Emulation.setUserAgentOverride``), the caller must be able to tell the two
+    apart (PR #384 review). The error ``message`` is browser-authored protocol text
+    (no token / cookie value).
+    """
+    request: dict[str, Any] = {"id": command_id, "method": method}
+    if params:
+        request["params"] = params
+    ws.send(json.dumps(request))
+    message = _recv_message(ws, command_id)
+    error = message.get("error")
+    if error is not None:
+        detail = error.get("message") if isinstance(error, dict) else error
+        raise CdpCommandError(f"{method} rejected: {detail}")
+    return cast(dict[str, Any], message.get("result", {}))
 
 
 def cdp_call_collecting(
@@ -254,18 +290,37 @@ def _cookie_expires(cookie: dict[str, Any]) -> float | None:
 # Every navigation therefore runs under the rewritten UA
 # (``Emulation.setUserAgentOverride``) and the minted clearance is bound to that same
 # string (D-40: a cf_clearance replays only under its issuing UA).
-_UA_MODEL_REWRITE = re.compile(r"redroid\d+_x86(?:_64)?")
-_UA_MODEL_REPLACEMENT = "Pixel 4"
+#
+# mangadot-placeholder-pages (2026-11-30): rewriting ONLY the model left the redroid
+# EMULATOR build id in place — ``Pixel 4 Build/RD2A.211001.002``, a model+build pairing
+# no real Pixel 4 ever shipped (RD2A is the AOSP/redroid emulator build every lane's
+# device reports). mangadot now keys an anti-scraper placeholder on exactly that
+# signature: every page image comes back HTTP 200 as the same 900x1280 "Read at
+# https://mangadot.net" WebP, which Pillow accepts, so jobs "completed" with no real
+# pages. Live token pinpoint (headed Patchright, each UA cleared on its own): dropping
+# the Build token, or swapping in a REAL Pixel-4 build id, serves the real page; the
+# WebView ``; wv`` / ``Version/4.0`` markers are NOT the trigger. Because the
+# cf_clearance is UA-bound, the gateway's image GET can only change UA by MINTING under
+# a different one — so the model AND its build token are rewritten TOGETHER here into
+# one coherent real-device persona: a Pixel 4 on its Android-11 release build
+# ``RQ3A.211001.001``. The persona is Android-11-specific (matches the redroid11 image
+# every lane runs — ``ro.build.version.release`` 11); a newer redroid image needs a
+# matching persona so the ``Android N`` token stays consistent.
+_UA_DEVICE_REWRITE = re.compile(r"redroid\d+_x86(?:_64)?(?:\s+Build/[^;)\s]+)?")
+_UA_DEVICE_REPLACEMENT = "Pixel 4 Build/RQ3A.211001.001"
 
 
 def effective_user_agent(raw: str | None) -> str | None:
-    """``raw`` with the redroid emulator model rewritten to a phone model (261101-plw).
+    """``raw`` with the redroid emulator device rewritten to a real phone persona.
 
-    Identity for a UA that carries no emulator model (and for ``None``/empty).
+    The emulator model (261101-plw) AND the emulator build token that follows it
+    (mangadot-placeholder-pages) are replaced together, so the result never pairs a
+    phone model with the emulator build id. Identity for a UA that carries no emulator
+    model (and for ``None``/empty).
     """
     if not raw:
         return raw
-    return _UA_MODEL_REWRITE.sub(_UA_MODEL_REPLACEMENT, raw)
+    return _UA_DEVICE_REWRITE.sub(_UA_DEVICE_REPLACEMENT, raw)
 
 
 def webview_user_agent(

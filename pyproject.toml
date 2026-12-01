@@ -7,6 +7,7 @@ dependencies = [
     "aiosqlite==0.22.1",
     "cachetools==7.1.4",
     "camoufox[geoip]==0.4.11",
+    "cryptography==50.0.2",
     "fastapi==0.136.3",
     "hdrhistogram==0.10.3",
     "httpx==0.28.1",

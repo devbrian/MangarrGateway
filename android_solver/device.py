@@ -35,7 +35,19 @@ WEBVIEW_ACTIVITY = f"{WEBVIEW_PACKAGE}/.WebViewBrowserActivity"
 _DEVTOOLS_SOCKET = "localabstract:webview_devtools_remote_{pid}"
 
 _DEFAULT_TARGET = "localhost:5555"
-_DEFAULT_LOCAL_PORT = 9222
+# mangadot-placeholder-pages (follow-up, 2026-12-01): ``0`` = let the adb server pick a
+# FRESH free local port for EVERY devtools forward (``adb forward tcp:0 …`` binds one
+# and prints it). Every lane's AdbDevice used to forward the SAME fixed ``tcp:9222`` in
+# the ONE sidecar adb server, and adb keys its forward table by local port ALONE
+# (verified on the deployed sidecar's adb 1.0.41): a second lane's forward silently
+# REBINDS the port to its own device, so the first lane's CDP calls reach the wrong
+# WebView ("No such target id"), and ``forward --remove tcp:9222`` ignores ``-s``, so
+# any lane's #275 teardown deleted the forward every other lane was using ("Connection
+# refused"). A mangadot solve overlapping a kagane solve / comix eval then failed
+# "clearance not minted before deadline" although its own WebView held the cookie. A
+# per-forward port means no two live forwards ever share a port, and an op removing its
+# own port can never touch another lane's.
+_EPHEMERAL_LOCAL_PORT = 0
 _DEFAULT_TIMEOUT = 30.0
 
 
@@ -70,6 +82,16 @@ def _parse_resolution(line: str) -> tuple[int, int] | None:
         return None
 
 
+def _parse_allocated_port(stdout: bytes) -> int:
+    """The port ``adb forward tcp:0 …`` printed (its last whitespace token)."""
+    tokens = stdout.decode("utf-8", "replace").split()
+    text = tokens[-1] if tokens else ""
+    port = int(text) if text.isascii() and text.isdigit() else 0
+    if not 0 < port < 65536:
+        raise AdbError(f"adb forward tcp:0 printed no usable port: {text[:40]!r}")
+    return port
+
+
 def _subprocess_runner(argv: list[str], *, timeout: float) -> CommandResult:
     """Default runner: shell out to the real ``adb`` CLI, bounded by ``timeout``."""
     proc = subprocess.run(  # noqa: S603 — argv is built from constants, never a shell string
@@ -89,6 +111,11 @@ class AdbDevice:
     The ``target`` is overridable so the sidecar can reach redroid by its
     docker-network host:port. Inject ``runner`` in tests to assert the exact argv
     emitted without touching a real device.
+
+    ``local_port`` defaults to ``0`` — a fresh adb-assigned port per devtools forward
+    (mangadot-placeholder-pages). A non-zero value pins one fixed port for manual
+    debugging only: never pin the same port on two devices in one process (the
+    cross-lane collision the default exists to prevent).
     """
 
     def __init__(
@@ -97,7 +124,7 @@ class AdbDevice:
         *,
         runner: CommandRunner | None = None,
         adb_path: str = "adb",
-        local_port: int = _DEFAULT_LOCAL_PORT,
+        local_port: int = _EPHEMERAL_LOCAL_PORT,
         default_timeout: float = _DEFAULT_TIMEOUT,
     ) -> None:
         self._target = target
@@ -166,27 +193,37 @@ class AdbDevice:
             raise AdbError(f"pidof {package} returned no pid (process not running?)")
         return int(first)
 
-    def forward_devtools(self, pid: int, *, local_port: int | None = None) -> int:
-        """Forward ``tcp:<local_port>`` to the WebView devtools socket; return port."""
-        port = local_port if local_port is not None else self._local_port
-        self._device(
+    def forward_devtools(self, pid: int) -> int:
+        """Forward a local TCP port to the WebView devtools socket; return that port.
+
+        By default the adb server binds a FRESH free port for this forward and prints
+        it (``adb forward tcp:0 …``). The caller MUST use the returned port for every
+        devtools call of the operation (``/json``, ``/json/version``, the page
+        websocket) and pass it back to :meth:`remove_forward` — the port belongs to
+        this forward alone (mangadot-placeholder-pages).
+        """
+        result = self._device(
             "forward",
-            f"tcp:{port}",
+            f"tcp:{self._local_port}",
             _DEVTOOLS_SOCKET.format(pid=pid),
         )
-        return port
+        if self._local_port != _EPHEMERAL_LOCAL_PORT:
+            return self._local_port
+        return _parse_allocated_port(result.stdout)
 
-    def remove_forward(self, local_port: int | None = None) -> None:
-        """Tear down the ``tcp:<local_port>`` devtools forward (counterpart of
+    def remove_forward(self, local_port: int) -> None:
+        """Tear down the devtools forward on ``local_port`` (counterpart of
         :meth:`forward_devtools`).
 
         Runs ``adb -s <target> forward --remove tcp:<port>`` so the ESTABLISHED
-        devtools forward created for a solve does not leak across solves (#275). The
-        port defaults to the configured ``local_port`` — the same value
-        :meth:`forward_devtools` forwards by default.
+        devtools forward created for an op does not leak across ops (#275).
+        ``local_port`` is REQUIRED and must be the port :meth:`forward_devtools`
+        returned for THIS op: adb's ``--remove`` matches by local port alone and
+        ignores ``-s``, so removing any other port could tear down another lane's
+        live forward (mangadot-placeholder-pages). ``-s`` stays in the argv because
+        adb rejects a serial-less ``forward`` once several devices are attached.
         """
-        port = local_port if local_port is not None else self._local_port
-        self._device("forward", "--remove", f"tcp:{port}")
+        self._device("forward", "--remove", f"tcp:{local_port}")
 
     def input_tap(self, x: int, y: int) -> None:
         """Hardware touch at device pixels ``(x, y)`` — a REAL tap, not synthetic JS."""

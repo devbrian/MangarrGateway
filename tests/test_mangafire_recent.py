@@ -1,12 +1,16 @@
-"""Unit tests for ``MangaFireSource.recent`` — JSON /api/titles → DIRECT newest chapter.
+"""Unit tests for ``MangaFireSource.recent`` — signed /api/v2/titles → newest chapter.
 
-``GET /api/titles?order[chapter_updated_at]=desc&limit=`` returns title-only items;
-``recent`` fans out the per-title chapter list (``GET /api/titles/{hid}/chapters``)
-under a bounded semaphore and mints the NEWEST chapter DIRECT. The chapter numeric id
-is always present, so there is no ``:DEFERRED``.
+``GET /api/v2/titles?order[chapter_updated_at]=desc&limit=`` returns title-only rows
+(``{data, meta}``; the hash title key is ``id``); ``recent`` fans out the per-title
+chapter list (``GET /api/v2/titles/{id}/chapters``) under a bounded semaphore and mints
+the NEWEST chapter DIRECT. The chapter id is always present, so there is no
+``:DEFERRED``.
 
-No network: a fake ``SourceContext`` routes ``get_json`` by URL and mints real handles.
-The ``_titles_body`` / ``_chapters_body`` builders here are shared by the search tests.
+No network: the fake ``SourceContext`` is :class:`tests.test_mangafire_vrf.SignedApiCtx`
+— every API call must carry a valid ``vrf`` from the site's (synthetic) request
+interceptor and comes back AES-GCM encrypted like the live API
+(mangafire-vrf-signer-missing). The ``_titles_body`` / ``_chapters_body`` builders and
+``_FakeCtx`` here are shared by the search tests.
 """
 
 from __future__ import annotations
@@ -17,34 +21,45 @@ from typing import Any
 
 import pytest
 
-from manga_gateway.handles.store import HandleStore
 from manga_gateway.sources.mangafire import MangaFireSource
-from tests.test_mangafire_vrf import stub_bootstrap_bytes
+from tests.test_mangafire_vrf import SignedApiCtx
 
 _GUID_RE = re.compile(r"^mangafire:[\w.-]+:ch-[\d.?]+:[a-z-]+:[\w.-]+$")
 
 
 def _titles_body(titles: list[dict[str, Any]]) -> dict[str, Any]:
-    """A ``/api/titles`` response: ``{items:[{id,hid,title,…}], meta}``."""
-    return {"items": titles, "meta": {"total": len(titles), "page": 1, "lastPage": 1}}
-
-
-def _chapters_body(
-    chapters: list[dict[str, Any]], *, page: int = 1, last_page: int = 1
-) -> dict[str, Any]:
-    """A ``/api/titles/{hid}/chapters`` response page (newest-first items)."""
+    """A ``/api/v2/titles`` response: ``{data:[{id,slug,title,…}], meta}``."""
     return {
-        "items": chapters,
-        "meta": {"total": len(chapters), "page": page, "lastPage": last_page},
+        "data": titles,
+        "meta": {"page": 1, "limit": len(titles), "has_more": False},
     }
 
 
-class _FakeCtx:
-    """Routes ``get_json`` for the titles + chapters endpoints from canned bodies.
+def _chapters_body(
+    chapters: list[dict[str, Any]],
+    *,
+    page: int = 1,
+    last_page: int | None = 1,
+    has_more: bool | None = None,
+) -> dict[str, Any]:
+    """A ``/api/v2/titles/{id}/chapters`` page (newest-first rows).
 
-    ``chapter_pages`` maps ``hid`` → an ordered list of page bodies (one per page
+    ``last_page=None`` drops ``meta.last_page``/``total`` (the API omits them unless
+    ``with_total=1`` is honoured) so only ``has_more`` drives pagination.
+    """
+    more = has_more if has_more is not None else (last_page or 1) > page
+    meta: dict[str, Any] = {"page": page, "limit": 200, "has_more": more}
+    if last_page is not None:
+        meta.update({"total": len(chapters), "last_page": last_page})
+    return {"data": chapters, "meta": meta}
+
+
+class _FakeCtx(SignedApiCtx):
+    """Routes the signed titles + chapters calls to canned (v2-shaped) bodies.
+
+    ``chapter_pages`` maps title ``id`` → an ordered list of page bodies (one per page
     number, 1-indexed); a single-page series is a one-element list. ``titles_body``
-    answers the ``/api/titles`` call. ``chapters_body`` answers ``/api/chapters/{id}``.
+    answers ``/titles``; ``chapters_body`` answers ``/chapters/{id}``.
     """
 
     def __init__(
@@ -54,17 +69,31 @@ class _FakeCtx:
         chapter_pages: dict[str, list[dict[str, Any]]],
         chapters_body: dict[str, Any] | None = None,
     ) -> None:
-        self.handle_store = HandleStore()
+        super().__init__(self._route)
         self._titles_body = titles_body
         self._chapter_pages = chapter_pages
         self._chapters_body = chapters_body or {}
-        self.get_json_calls: list[str] = []
-        self.get_json_params: list[dict[str, Any]] = []
-        # (hid, page) for every /api/titles/{hid}/chapters GET — lets tests assert
-        # recent never paginates past page 1 per title.
+        # (id, page) for every /titles/{id}/chapters GET — lets tests assert recent
+        # never paginates past page 1 per title.
         self.chapter_page_gets: list[tuple[str, int]] = []
-        self.candidates_enumerated: int | None = None
-        self.expected_pages: int | None = None
+
+    def _route(self, path: str, params: dict[str, str]) -> dict[str, Any]:
+        m = re.fullmatch(r"/titles/([^/]+)/chapters", path)
+        if m:
+            hid = m.group(1)
+            pages = self._chapter_pages.get(hid, [_chapters_body([])])
+            page = int(params.get("page", "1"))
+            self.chapter_page_gets.append((hid, page))
+            return pages[min(page - 1, len(pages) - 1)]
+        if path.startswith("/chapters/"):
+            return self._chapters_body
+        if path == "/titles":
+            return self._titles_body
+        raise AssertionError(f"unexpected API path {path!r}")
+
+    @property
+    def chapter_calls(self) -> list[tuple[str, dict[str, str]]]:
+        return [c for c in self.api_calls if c[0].endswith("/chapters")]
 
     async def cached_resolve(self, key: Any, fetch_fn: Any) -> Any:
         return await fetch_fn()
@@ -82,43 +111,23 @@ class _FakeCtx:
     ) -> tuple[Any, ...]:
         return ("mangafire", hid, tuple(sorted(languages)))
 
-    async def get_bytes(self, url: str, *, limited: bool = False) -> bytes:
-        # The vrf signer's homepage + chunk bootstrap (261101-r4c).
-        return stub_bootstrap_bytes(url)
-
-    async def get_json(self, url: str, **params: Any) -> dict[str, Any]:
-        self.get_json_calls.append(url)
-        self.get_json_params.append(params)
-        m = re.search(r"/api/titles/([^/]+)/chapters", url)
-        if m:
-            hid = m.group(1)
-            pages = self._chapter_pages.get(hid, [_chapters_body([])])
-            page = int(params.get("page", 1))
-            self.chapter_page_gets.append((hid, page))
-            return pages[min(page - 1, len(pages) - 1)]
-        if "/api/chapters/" in url:
-            return self._chapters_body
-        if "/api/titles" in url:
-            return self._titles_body
-        raise AssertionError(f"unexpected get_json url {url!r}")
-
 
 @pytest.mark.asyncio
 async def test_recent_mints_direct_newest_chapter_per_title() -> None:
     titles = [
-        {"id": 1, "hid": "kw9", "title": "Blue Lock"},
-        {"id": 2, "hid": "abc", "title": "One Piece"},
+        {"id": "kw9j9", "slug": "blue-lock", "title": "Blue Lock"},
+        {"id": "abc12", "slug": "one-piece", "title": "One Piece"},
     ]
     chapter_pages = {
-        "kw9": [
+        "kw9j9": [
             _chapters_body(
                 [
-                    {"id": 5002, "number": "346.2", "createdAt": 1757308339},
-                    {"id": 5001, "number": "346.1", "createdAt": 1757208339},
+                    {"id": "z5orjwq", "number": 346.2, "created_at": 1757308339},
+                    {"id": "0wdxdye", "number": 346.1, "created_at": 1757208339},
                 ]
             )
         ],
-        "abc": [_chapters_body([{"id": 9001, "number": "1120", "createdAt": 1}])],
+        "abc12": [_chapters_body([{"id": "q1w2e3r", "number": 1120, "created_at": 1}])],
     }
     ctx = _FakeCtx(titles_body=_titles_body(titles), chapter_pages=chapter_pages)
     releases = await MangaFireSource().recent(
@@ -133,32 +142,55 @@ async def test_recent_mints_direct_newest_chapter_per_title() -> None:
     # Newest chapter (the first/newest-first row) is the DIRECT mint.
     assert by_title["Blue Lock"].chapter_number == Decimal("346.2")
     assert by_title["One Piece"].chapter_number == Decimal("1120")
+    # v2 ``created_at`` (unix seconds) becomes the publish date.
+    assert by_title["Blue Lock"].publish_date == "2025-09-08T05:12:19+00:00"
+    resolved: dict[str, str] = {}
     for rel in releases:
         assert _GUID_RE.match(rel.guid), rel.guid
         assert rel.download_handle
         assert ":" not in rel.download_handle  # opaque, not a structured composite
         record = await ctx.handle_store.resolve(rel.download_handle)
         assert record is not None
-        # The chapter_id is the numeric chapter id (the resolve unit).
-        assert record.chapter_id.isdigit()
+        resolved[rel.manga_title or ""] = record.chapter_id
         assert rel.language == "en"
-    # The recent feed used the required order[...] bracket param, vrf-signed
-    # (261101-r4c) — it travels in the params dict, not the URL string.
-    assert any(
-        p.get("order[chapter_updated_at]") == "desc" and p.get("vrf")
-        for p in ctx.get_json_params
+    # The resolve unit is the v2 chapter id (the /chapters/{id} key).
+    assert resolved == {"Blue Lock": "z5orjwq", "One Piece": "q1w2e3r"}
+    # The recent feed used the required order[...] bracket param (the fake 403s any
+    # call whose vrf the synthetic interceptor did not sign over exactly this query).
+    recent_call = ("/titles", {"order[chapter_updated_at]": "desc", "limit": "20"})
+    assert recent_call in ctx.api_calls
+
+
+@pytest.mark.asyncio
+async def test_recent_chapter_page_request_shape() -> None:
+    """Page 1, ``limit=200`` (the API cap; 201 → 422), language-scoped, with_total."""
+    ctx = _FakeCtx(
+        titles_body=_titles_body([{"id": "kw9j9", "title": "Blue Lock"}]),
+        chapter_pages={"kw9j9": [_chapters_body([{"id": "a", "number": 1}])]},
     )
+    await MangaFireSource().recent(
+        languages=["fr"],
+        limit=5,
+        since=None,
+        ctx=ctx,  # type: ignore[arg-type]
+    )
+    assert ctx.chapter_calls == [
+        (
+            "/titles/kw9j9/chapters",
+            {"language": "fr", "limit": "200", "page": "1", "with_total": "1"},
+        )
+    ]
 
 
 @pytest.mark.asyncio
 async def test_recent_skips_title_with_empty_chapter_list() -> None:
     titles = [
-        {"id": 1, "hid": "kw9", "title": "Blue Lock"},
-        {"id": 2, "hid": "zzz", "title": "Empty Title"},
+        {"id": "kw9j9", "title": "Blue Lock"},
+        {"id": "zzz00", "title": "Empty Title"},
     ]
     chapter_pages = {
-        "kw9": [_chapters_body([{"id": 1, "number": "1", "createdAt": 1}])],
-        "zzz": [_chapters_body([])],  # no chapters → skipped, never crashes the poll
+        "kw9j9": [_chapters_body([{"id": "a1", "number": 1, "created_at": 1}])],
+        "zzz00": [_chapters_body([])],  # no chapters → skipped, never crashes the poll
     }
     ctx = _FakeCtx(titles_body=_titles_body(titles), chapter_pages=chapter_pages)
     releases = await MangaFireSource().recent(
@@ -172,9 +204,9 @@ async def test_recent_skips_title_with_empty_chapter_list() -> None:
 
 @pytest.mark.asyncio
 async def test_recent_bounds_fanout_by_limit() -> None:
-    titles = [{"id": i, "hid": f"h{i}", "title": f"Title {i}"} for i in range(5)]
+    titles = [{"id": f"h{i}", "title": f"Title {i}"} for i in range(5)]
     chapter_pages = {
-        f"h{i}": [_chapters_body([{"id": 100 + i, "number": "1", "createdAt": 1}])]
+        f"h{i}": [_chapters_body([{"id": f"c{i}", "number": 1, "created_at": 1}])]
         for i in range(5)
     }
     ctx = _FakeCtx(titles_body=_titles_body(titles), chapter_pages=chapter_pages)
@@ -186,8 +218,7 @@ async def test_recent_bounds_fanout_by_limit() -> None:
     )
     # limit=2 bounds the per-title fan-out → at most 2 chapter-list GETs + 2 releases.
     assert len(releases) == 2
-    chapter_gets = [u for u in ctx.get_json_calls if "/chapters" in u]
-    assert len(chapter_gets) == 2
+    assert len(ctx.chapter_calls) == 2
 
 
 @pytest.mark.asyncio
@@ -195,23 +226,23 @@ async def test_recent_fetches_only_page_1_per_title() -> None:
     """Recent must read ONLY page 1 per title — never paginate the full history.
 
     The newest chapter is page-1 row 0 (newest-first), so even a multi-page series
-    (``lastPage=3`` here) must produce exactly one chapters GET, at ``page=1``.
+    (``last_page=3`` here) must produce exactly one chapters GET, at ``page=1``.
     """
-    titles = [{"id": 50, "hid": "l33", "title": "Naruto"}]
+    titles = [{"id": "l33", "title": "Naruto"}]
     # A 3-page series: if recent paginated (like search's _chapter_list) it would GET
     # pages 1, 2 AND 3. Page 1's row 0 (number 700) is the newest and all recent needs.
     chapter_pages = {
         "l33": [
             _chapters_body(
-                [{"id": 4736538, "number": "700", "createdAt": 1757308339}],
+                [{"id": "n700", "number": 700, "created_at": 1757308339}],
                 page=1,
                 last_page=3,
             ),
             _chapters_body(
-                [{"id": 111, "number": "400", "createdAt": 2}], page=2, last_page=3
+                [{"id": "n400", "number": 400, "created_at": 2}], page=2, last_page=3
             ),
             _chapters_body(
-                [{"id": 222, "number": "1", "createdAt": 3}], page=3, last_page=3
+                [{"id": "n1", "number": 1, "created_at": 3}], page=3, last_page=3
             ),
         ]
     }

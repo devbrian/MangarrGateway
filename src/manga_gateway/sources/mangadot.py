@@ -156,8 +156,14 @@ _CHAPTER_ID_SEP = "|"
 # ``^/chapters/`` (RESEARCH §SSRF). The folder/filename shape varies per source
 # (``manga_{id}/chapter_{n}/`` for scraped, ``manga_{id}/user_{uid}_…/`` for user),
 # so only the STABLE invariants are enforced: ``/chapters/`` prefix + image ext.
+# ``avif`` added (debug mangadot-placeholder-pages, stage 2): mangadot now serves some
+# chapters' pages as AVIF at the same same-origin ``/chapters/`` paths (live
+# ``1277654|user``: 45 x ``.../user_0_ch1_en_…/NNN.avif``), and the extension-only pin
+# failed every such job at the allowlist (52 in 30 d). Only the extension set widened —
+# host/scheme/namespace/traversal checks are unchanged. Matches the atsumaru/mangaball
+# (debug avif-image-ssrf-allowlist) and kagane avif-inclusive pins.
 _MANGADOT_IMG_PATH_RE = re.compile(
-    r"^/chapters/[A-Za-z0-9_./-]+\.(webp|jpg|jpeg|png)$",
+    r"^/chapters/[A-Za-z0-9_./-]+\.(webp|jpg|jpeg|png|avif)$",
     re.IGNORECASE,
 )
 
@@ -291,6 +297,22 @@ class MangadotSource(Source):
     # is NOT newest-first). Mirrors atsumaru/mangafire; ``/caps`` advertises
     # ``supportsRecent: true``.
     supports_recent = True
+    # Placeholder fail-loud guard (debug ``mangadot-placeholder-pages``, 2026-11-30):
+    # mangadot answers every page-image GET made under a User-Agent it has flagged with
+    # ONE static anti-scraper WebP — white 900x1280, "Read at https://mangadot.net" /
+    # "MangaDot.net", 13358 B — at HTTP 200 on the page's own URL (no redirect, no
+    # header tell). It decodes cleanly, so before this guard every page of every job was
+    # that image and the job still reported ``completed``. The trigger was the
+    # android-solver persona UA ``Pixel 4 Build/RD2A.211001.002`` (fixed in
+    # ``android_solver/cdp.py``), but mangadot can flag the next persona too — these two
+    # framework-checked attrs make any recurrence FAIL the job loudly instead of
+    # shipping placeholders: the exact digest of the known placeholder (live-captured;
+    # can never match a real page), and the all-pages-identical shape for a NEW
+    # placeholder variant whose digest is not listed yet.
+    placeholder_image_sha256 = frozenset(
+        {"72cb8b3e7b3a66f8446e93ebad9b62428667c5e5034737911b1bbb4a21577e0e"}
+    )
+    reject_uniform_pages = True
 
     async def search(self, req: SearchRequest, ctx: SourceContext) -> list[Release]:
         """Keyword search → per-(chapter row) Releases (SRCH-01..07, D-08).
@@ -695,9 +717,13 @@ class MangadotSource(Source):
 
         Delegates to ``ctx.get_bytes`` (mirror mangadex/mangaball): bounded by the
         per-job semaphore, NOT the per-source API limiter (D-31). Mangadot serves
-        plaintext webp/jpg/png same-origin. A ``Referer: https://mangadot.net/`` is
-        added ONLY if the live loop shows the image GET hotlink-403s with a bare GET
-        (RESEARCH §image — likely unneeded; live-tune).
+        plaintext webp/jpg/png/avif same-origin. No Referer/Origin is needed —
+        re-verified live in debug ``mangadot-placeholder-pages`` (bare,
+        reader-Referer, root-Referer, Origin-only and foreign-Referer GETs all return
+        the identical real page). What DOES matter is the User-Agent riding the
+        cf_clearance: a flagged UA gets the
+        "Read at https://mangadot.net" placeholder at HTTP 200, which the engine rejects
+        via ``placeholder_image_sha256`` / ``reject_uniform_pages`` (class attrs above).
         """
         return await ctx.get_bytes(url)
 

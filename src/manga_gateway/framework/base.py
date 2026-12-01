@@ -165,6 +165,23 @@ class Source(ABC):
     # ``ttl_overrides`` map, and the framework clamps each entry to the 60-min handle
     # TTL ceiling (CACHE-05) regardless of the override.
     enum_cache_ttl_seconds: int | None = None
+    # Placeholder fail-loud guard, part 1 (debug ``mangadot-placeholder-pages``): the
+    # lowercase SHA-256 hex digests of KNOWN upstream placeholder images — an
+    # anti-scraper substitute (e.g. mangadot's "Read at https://mangadot.net" WebP)
+    # that the site serves with HTTP 200 IN PLACE of the real page. It is a valid,
+    # decodable image, so Pillow validation (PKG-04) accepts it and the job would
+    # "complete" with no real pages. The engine hashes each fetched page ONLY when this
+    # set is non-empty and fails the job on a match instead of packaging it. An exact
+    # digest can never match a legitimate page. Empty (default) = every other source
+    # byte-for-byte unchanged (no hashing at all).
+    placeholder_image_sha256: frozenset[str] = frozenset()
+    # Placeholder fail-loud guard, part 2 (debug ``mangadot-placeholder-pages``): fail a
+    # multi-page chapter whose pages are ALL byte-identical — the shape of a placeholder
+    # served for every page URL (one static image regardless of path), which catches a
+    # NEW placeholder variant whose digest is not yet in ``placeholder_image_sha256``.
+    # A real chapter never repeats one image on every page; a single-page chapter is
+    # never judged. ``False`` (default) = unchanged.
+    reject_uniform_pages: bool = False
 
     @staticmethod
     def chapter_matches(req: SearchRequest, chapter_number: Decimal | None) -> bool:
