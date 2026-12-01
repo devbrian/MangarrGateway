@@ -31,7 +31,11 @@ import pytest
 from PIL import Image
 
 from manga_gateway.jobs.model import JobStatus
-from manga_gateway.jobs.package import describe_non_image, is_valid_image
+from manga_gateway.jobs.package import (
+    _structure_verdict,
+    describe_non_image,
+    is_valid_image,
+)
 from manga_gateway.jobs.store import open_store
 
 from .test_job_engine import _engine_for, _has_cbz_under, _make_job, _StubSource
@@ -62,13 +66,32 @@ def _jpeg_exif() -> bytes:
     return _encode(_noise(), format="JPEG", quality=85, exif=exif.tobytes())
 
 
+def _gif_animated() -> bytes:
+    """Two frames, loop=0 and a comment, so extension blocks are present."""
+    return _encode(
+        _noise().convert("P"),
+        format="GIF",
+        save_all=True,
+        append_images=[_noise(1).convert("P")],
+        loop=0,
+        duration=100,
+        comment=b"261130-wvy",
+    )
+
+
 _FIXTURES: dict[str, bytes] = {
     "jpeg-baseline": _encode(_noise(), format="JPEG", quality=85),
     "jpeg-progressive": _encode(_noise(), format="JPEG", quality=85, progressive=True),
     "jpeg-exif": _jpeg_exif(),
+    "png": _encode(_noise(), format="PNG"),
+    "gif-static": _encode(_noise().convert("P"), format="GIF"),
+    "gif-animated": _gif_animated(),
+    "webp-lossy": _encode(_noise(), format="WEBP", quality=80),
+    "webp-lossless": _encode(_noise(), format="WEBP", lossless=True),
+    "avif": _encode(_noise(), format="AVIF", quality=60),
 }
 
-_JPEG_FIXTURES = ["jpeg-baseline", "jpeg-progressive", "jpeg-exif"]
+_ALL_FIXTURES = list(_FIXTURES)
 
 
 def _cuts(n: int) -> list[int]:
@@ -81,12 +104,12 @@ def _cuts(n: int) -> list[int]:
 # ─────────────────────────── package level ───────────────────────────
 
 
-@pytest.mark.parametrize("name", _JPEG_FIXTURES)
+@pytest.mark.parametrize("name", _ALL_FIXTURES)
 def test_whole_image_passes(name: str) -> None:
     assert is_valid_image(_FIXTURES[name]) is True
 
 
-@pytest.mark.parametrize("name", _JPEG_FIXTURES)
+@pytest.mark.parametrize("name", _ALL_FIXTURES)
 def test_every_cut_is_rejected_without_raising(name: str) -> None:
     data = _FIXTURES[name]
     accepted = [n for n in _cuts(len(data)) if is_valid_image(data[:n])]
@@ -116,6 +139,15 @@ def test_describe_names_the_jpeg_truncation() -> None:
 
 
 @pytest.mark.parametrize(
+    "name", ["png", "gif-static", "gif-animated", "webp-lossy", "avif"]
+)
+def test_describe_names_the_truncation_for_every_format(name: str) -> None:
+    for cut in (1, 2, 16):
+        desc = describe_non_image(_FIXTURES[name][:-cut])
+        assert "truncated=" in desc, (name, cut, desc)
+
+
+@pytest.mark.parametrize(
     "body",
     [
         b"<!DOCTYPE html><html><body>520</body></html>",
@@ -127,6 +159,43 @@ def test_describe_names_the_jpeg_truncation() -> None:
 )
 def test_describe_non_image_bodies_carry_no_truncated_field(body: bytes) -> None:
     assert "truncated=" not in describe_non_image(body)
+
+
+def test_avif_box_walk_size_zero_and_largesize() -> None:
+    """Size 0 = last box runs to EOF; size 1 = u64 largesize (ISO-BMFF)."""
+    ftyp = (16).to_bytes(4, "big") + b"ftypavif" + b"\x00" * 4
+    to_eof = ftyp + (0).to_bytes(4, "big") + b"mdat" + b"x" * 40
+    assert _structure_verdict(to_eof, "AVIF") == (True, None)
+    large = ftyp + (1).to_bytes(4, "big") + b"mdat" + (16 + 40).to_bytes(8, "big")
+    assert _structure_verdict(large + b"x" * 40, "AVIF") == (True, None)
+    verdict, reason = _structure_verdict(large + b"x" * 39, "AVIF")
+    assert verdict is False
+    assert reason is not None and "declares 56 bytes" in reason
+
+
+def test_webp_bytes_beyond_riff_size_are_not_truncation() -> None:
+    webp = _FIXTURES["webp-lossy"]
+    assert _structure_verdict(webp + b"\x00\x00", "WEBP") == (True, None)
+
+
+@pytest.mark.parametrize(
+    ("fmt", "magic"),
+    [
+        ("JPEG", b"\xff\xd8\xff"),
+        ("PNG", b"\x89PNG\r\n\x1a\n"),
+        ("GIF", b"GIF89a"),
+        ("WEBP", b"RIFF\xff\xff\xff\xffWEBP"),
+        ("AVIF", b"\x00\x00\x00\x01ftypavif"),
+    ],
+)
+def test_hostile_bytes_never_raise(fmt: str, magic: bytes) -> None:
+    """T-wvy-02: bounds-checked walks never raise or hang on hostile sizes."""
+    rng = random.Random(386)
+    for _ in range(300):
+        body = magic + rng.randbytes(rng.randrange(0, 64))
+        verdict, _reason = _structure_verdict(body, fmt)
+        assert verdict in (True, False, None)
+        assert is_valid_image(body) in (True, False)
 
 
 # ─────────────────────────── engine level ───────────────────────────
@@ -164,7 +233,7 @@ def _cbz_entries(path: str) -> list[bytes]:
         return [zf.read(name) for name in zf.namelist()]
 
 
-_ENGINE_FORMATS = ["jpeg-baseline"]
+_ENGINE_FORMATS = ["jpeg-baseline", "png", "gif-static", "webp-lossy", "avif"]
 
 
 @pytest.mark.asyncio

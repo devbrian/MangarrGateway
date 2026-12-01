@@ -94,9 +94,138 @@ def staging_temp_glob(job_id: str, *, output_format: str) -> str:
 # Pillow raises it for a broken PNG chunk (and some AVIF truncations); before
 # 261130-wvy it escaped ``is_valid_image``, ``asyncio.to_thread`` and the engine's
 # per-page re-fetch, and failed the whole job as "job failed: SyntaxError" (#386).
-_PILLOW_ERRORS = (UnidentifiedImageError, OSError, ValueError, SyntaxError)
+# ``DecompressionBombError`` (a plain ``Exception``) escaped the same way for a
+# garbled header declaring > 2x MAX_IMAGE_PIXELS; the bomb guard itself is left
+# untouched — the page is simply rejected as invalid.
+_PILLOW_ERRORS = (
+    UnidentifiedImageError,
+    OSError,
+    ValueError,
+    SyntaxError,
+    Image.DecompressionBombError,
+)
 
 _JPEG_EOI = b"\xff\xd9"
+# The complete 12-byte PNG IEND chunk: zero length, type, fixed CRC.
+_PNG_IEND = b"\x00\x00\x00\x00IEND\xaeB`\x82"
+
+# A structural verdict: (True, None) complete, (False, reason) truncated,
+# (None, None) undetermined (the full-decode arbiter decides).
+_Verdict = tuple[bool | None, str | None]
+
+
+def _jpeg_verdict(content: bytes) -> _Verdict:
+    # Strict: no corpus JPEG carried bytes after its final EOI (0/502), so no
+    # trailing-padding tolerance (bench jpeg_trailing_tolerance=false). A future
+    # real-world trailer quirk is a one-line relaxation here.
+    if content[-2:] == _JPEG_EOI:
+        return True, None
+    return False, "jpeg missing end-of-image marker FFD9"
+
+
+def _png_verdict(content: bytes) -> _Verdict:
+    # Every corpus PNG (110/110) ends with the exact IEND chunk. Full decode alone
+    # misses a cut inside IEND (zlib data is already complete), hence this rule.
+    if content.endswith(_PNG_IEND):
+        return True, None
+    return False, "png missing IEND chunk"
+
+
+def _gif_skip_sub_blocks(content: bytes, off: int) -> int | None:
+    """Skip GIF data sub-blocks from ``off``; the offset after the zero-length
+    terminator, or ``None`` if the stream runs off the end. Each iteration
+    advances by at least one byte (T-wvy-02)."""
+    n = len(content)
+    while off < n:
+        size = content[off]
+        off += 1 + size
+        if size == 0:
+            return off
+    return None
+
+
+def _gif_verdict(content: bytes) -> _Verdict:
+    """Walk the GIF block stream to the 0x3B trailer.
+
+    A bare "ends with 0x3B" test is wrong: a cut inside LZW data ends in 0x3B about
+    one time in 256. An unrecognised introducer is undetermined (decode arbiter),
+    which errs toward accepting unusual real GIFs rather than rejecting them.
+    """
+    n = len(content)
+    off = 13  # 6-byte signature + 7-byte logical screen descriptor
+    if n >= off and content[10] & 0x80:
+        off += 3 * (1 << ((content[10] & 0x07) + 1))  # global colour table
+    nxt: int | None = off if n >= 13 else None
+    while nxt is not None and nxt < n:
+        off = nxt
+        intro = content[off]
+        if intro == 0x3B:  # trailer
+            return True, None
+        if intro == 0x21:  # extension: label byte, then data sub-blocks
+            nxt = _gif_skip_sub_blocks(content, off + 2)
+        elif intro == 0x2C:  # image descriptor (9 bytes after the introducer)
+            if off + 10 > n:
+                break
+            packed = content[off + 9]
+            data = off + 10
+            if packed & 0x80:
+                data += 3 * (1 << ((packed & 0x07) + 1))  # local colour table
+            # 1-byte LZW minimum code size, then data sub-blocks
+            nxt = _gif_skip_sub_blocks(content, data + 1)
+        else:
+            return None, None
+    return False, f"gif block stream ends before trailer 0x3B at offset {n}"
+
+
+def _webp_verdict(content: bytes) -> _Verdict:
+    # Truncation = shorter than the RIFF size declares; bytes beyond the declared
+    # size are not truncation. Every corpus WebP (976/976) matches exactly.
+    declared = int.from_bytes(content[4:8], "little") + 8 if len(content) >= 8 else 8
+    if len(content) >= 12 and declared <= len(content):
+        return True, None
+    return False, f"webp RIFF declares {declared} bytes, got {len(content)}"
+
+
+def _avif_verdict(content: bytes) -> _Verdict:
+    """Walk the top-level ISO-BMFF boxes; the walk must end exactly at EOF.
+
+    Size 1 = 16-byte header with a u64 largesize; size 0 = box runs to EOF
+    (complete). Every box advances the offset by at least its 8-byte header
+    (T-wvy-02). Every corpus AVIF (83/83) sums exactly to its length.
+    """
+    n = len(content)
+    off = 0
+    while off < n:
+        remain = n - off
+        if remain < 8:
+            return False, f"avif box at offset {off} has an incomplete header"
+        size = int.from_bytes(content[off : off + 4], "big")
+        header = 8
+        if size == 1:
+            if remain < 16:
+                return False, f"avif box at offset {off} has an incomplete header"
+            size = int.from_bytes(content[off + 8 : off + 16], "big")
+            header = 16
+        elif size == 0:
+            return True, None  # last box extends to end of file
+        if size < header:
+            return False, f"avif box at offset {off} declares invalid size {size}"
+        if size > remain:
+            return (
+                False,
+                f"avif box at offset {off} declares {size} bytes, only {remain} remain",
+            )
+        off += size
+    return True, None
+
+
+_STRUCTURE_CHECKS = {
+    "JPEG": _jpeg_verdict,
+    "PNG": _png_verdict,
+    "GIF": _gif_verdict,
+    "WEBP": _webp_verdict,
+    "AVIF": _avif_verdict,
+}
 
 
 def _structure_verdict(
@@ -119,15 +248,10 @@ def _structure_verdict(
     while the structural checks caught every truncation in the matrix at under
     0.001 ms/page with zero rejections across 1671 real pages.
     """
-    if fmt == "JPEG":
-        # Strict: no corpus JPEG carried bytes after its final EOI (0/502), so no
-        # trailing-padding tolerance (bench jpeg_trailing_tolerance=false).
-        if content[-2:] == _JPEG_EOI:
-            return True, None
-        return False, "jpeg missing end-of-image marker FFD9"
-    if fmt in ("PNG", "GIF", "WEBP", "AVIF"):
-        return True, None
-    return None, None
+    check = _STRUCTURE_CHECKS.get(fmt or "")
+    if check is None:
+        return None, None
+    return check(content)
 
 
 def is_valid_image(content: bytes) -> bool:

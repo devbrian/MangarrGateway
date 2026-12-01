@@ -653,6 +653,72 @@ def print_bench(r: dict[str, Any]) -> None:
         print(f"  - {reason}")
 
 
+# ---------------------------------------------------------------------------
+# check
+# ---------------------------------------------------------------------------
+def cmd_check(args: argparse.Namespace) -> int:
+    # The SHIPPED guard, not the bench candidates above.
+    from manga_gateway.jobs.package import describe_non_image, is_valid_image
+
+    per_format: dict[str, int] = {}
+    per_archive: dict[str, int] = {}
+    rejections: list[dict[str, Any]] = []
+    rows: list[tuple[int, float, float]] = []  # (pixels, verify_ms, shipped_ms)
+    for page, data in iter_pages(args.roots):
+        per_format[page.fmt] = per_format.get(page.fmt, 0) + 1
+        key = f"{Path(page.root).name}/{page.archive}"
+        per_archive[key] = per_archive.get(key, 0) + 1
+        if not is_valid_image(data):
+            rejections.append(
+                {
+                    "archive": key,
+                    "entry": page.entry,
+                    "format": page.fmt,
+                    "describe": describe_non_image(data),
+                    "tail32": data[-32:].hex(),
+                }
+            )
+        v = time_min(partial(check_v, data))
+        s = time_min(partial(is_valid_image, data))
+        rows.append((page.pixels, v, s))
+
+    total = sum(per_format.values())
+    print(f"pages={total} archives={len(per_archive)}")
+    print("per format: " + ", ".join(f"{k}={v}" for k, v in sorted(per_format.items())))
+    print("per archive:")
+    for k, v in sorted(per_archive.items()):
+        print(f"  {v:4}  {k}")
+    added = [s - v for _, v, s in rows]
+    largest = sorted(rows, key=lambda r: r[0], reverse=True)[:LARGEST_N]
+    added_total = sum(s - v for _, v, s in largest)
+    p95 = pct(added, 0.95)
+    print(
+        f"added over verify-only: p95={p95:.4f} ms/page median="
+        f"{statistics.median(added) if added else 0.0:.4f} ms; total over the "
+        f"{len(largest)} largest-pixel pages={added_total:.2f} ms "
+        f"(verify-only {sum(r[1] for r in largest):.2f} ms, shipped "
+        f"{sum(r[2] for r in largest):.2f} ms)"
+    )
+    print(f"rejections={len(rejections)}")
+    for rej in rejections:
+        print(f"  REJECT {rej['format']} {rej['archive']}:{rej['entry']}")
+        print(f"         {rej['describe']}")
+        print(f"         tail32={rej['tail32']}")
+    if total == 0:
+        print("no pages found", file=sys.stderr)
+        return 1
+    if rejections:
+        return 1
+    if p95 > BUDGET_P95_MS or added_total > BUDGET_TOTAL_MS:
+        print(
+            f"BUDGET OVERRUN: p95 {p95:.3f} > {BUDGET_P95_MS} or total "
+            f"{added_total:.1f} > {BUDGET_TOTAL_MS}",
+            file=sys.stderr,
+        )
+        return 2
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0] if __doc__ else "")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -660,6 +726,9 @@ def main(argv: list[str] | None = None) -> int:
     b.add_argument("roots", nargs="+", help="corpus roots (searched for **/*.cbz)")
     b.add_argument("--out", required=True, help="path for the JSON report")
     b.set_defaults(func=cmd_bench)
+    c = sub.add_parser("check", help="run the shipped is_valid_image over a corpus")
+    c.add_argument("roots", nargs="+", help="corpus roots (searched for **/*.cbz)")
+    c.set_defaults(func=cmd_check)
     args = ap.parse_args(argv)
     result: int = args.func(args)
     return result
