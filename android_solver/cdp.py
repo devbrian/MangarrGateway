@@ -102,7 +102,11 @@ def _belongs_to_host(cookie: dict[str, Any], host: str) -> bool:
     return host == domain or host.endswith("." + domain)
 
 
-def _recv_result(ws: WebSocketLike, command_id: int) -> dict[str, Any]:
+class CdpCommandError(RuntimeError):
+    """The browser answered a CDP command with an ``error`` frame (it did NOT run)."""
+
+
+def _recv_message(ws: WebSocketLike, command_id: int) -> dict[str, Any]:
     """Read CDP frames until the response matching ``command_id`` arrives."""
     while True:
         raw = ws.recv()
@@ -110,7 +114,12 @@ def _recv_result(ws: WebSocketLike, command_id: int) -> dict[str, Any]:
             raw = raw.decode("utf-8", "replace")
         message = json.loads(raw)
         if message.get("id") == command_id:
-            return cast(dict[str, Any], message.get("result", {}))
+            return cast(dict[str, Any], message)
+
+
+def _recv_result(ws: WebSocketLike, command_id: int) -> dict[str, Any]:
+    """The matching response's ``result`` payload (``{}`` for an ``error`` frame)."""
+    return cast(dict[str, Any], _recv_message(ws, command_id).get("result", {}))
 
 
 def cdp_call(
@@ -130,6 +139,33 @@ def cdp_call(
         request["params"] = params
     ws.send(json.dumps(request))
     return _recv_result(ws, command_id)
+
+
+def cdp_call_checked(
+    ws: WebSocketLike,
+    method: str,
+    params: dict[str, Any] | None = None,
+    *,
+    command_id: int,
+) -> dict[str, Any]:
+    """Like ``cdp_call``, but RAISE :class:`CdpCommandError` on an ``error`` response.
+
+    ``cdp_call`` flattens a rejected command to ``{}`` — indistinguishable from the
+    empty ``result`` of a command that ran. For a command whose only signal IS that it
+    ran (``Emulation.setUserAgentOverride``), the caller must be able to tell the two
+    apart (PR #384 review). The error ``message`` is browser-authored protocol text
+    (no token / cookie value).
+    """
+    request: dict[str, Any] = {"id": command_id, "method": method}
+    if params:
+        request["params"] = params
+    ws.send(json.dumps(request))
+    message = _recv_message(ws, command_id)
+    error = message.get("error")
+    if error is not None:
+        detail = error.get("message") if isinstance(error, dict) else error
+        raise CdpCommandError(f"{method} rejected: {detail}")
+    return cast(dict[str, Any], message.get("result", {}))
 
 
 def cdp_call_collecting(

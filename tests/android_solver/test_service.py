@@ -1439,6 +1439,7 @@ def _build_pipeline(
     )
     monkeypatch.setattr(service, "time", clock)
     monkeypatch.setattr(service, "cdp_call", lambda *a, **k: {})
+    monkeypatch.setattr(service, "cdp_call_checked", lambda *a, **k: {})
     monkeypatch.setattr(service, "locate_checkbox", locate)
     monkeypatch.setattr(service, "extract_clearance", extract)
     monkeypatch.setattr(service, "webview_user_agent", lambda url, **kwargs: "UA-wv")
@@ -1510,6 +1511,7 @@ def _frame_pipeline(
     )
     monkeypatch.setattr(service, "time", clock)
     monkeypatch.setattr(service, "cdp_call", cdp)
+    monkeypatch.setattr(service, "cdp_call_checked", cdp)
     monkeypatch.setattr(service, "extract_clearance", extract)
     return pipeline
 
@@ -2120,6 +2122,7 @@ def _eval_pipeline(
         egress_read_timeout_s=1.0,
     )
     monkeypatch.setattr(service, "cdp_call", cdp)
+    monkeypatch.setattr(service, "cdp_call_checked", cdp)
     return pipeline
 
 

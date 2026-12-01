@@ -219,6 +219,7 @@ def _eval_pipeline(
     )
     monkeypatch.setattr(service, "time", clock)
     monkeypatch.setattr(service, "cdp_call", fake)
+    monkeypatch.setattr(service, "cdp_call_checked", fake)
     if tap:
         # The clear-if-challenged path reuses /solve's tap machinery. Return no token
         # on the FIRST poll so a tap actually fires, then mint — exactly the /solve
@@ -440,6 +441,41 @@ def test_eval_with_clearance_returns_value_and_minted_cookie(
     assert clearance.cf_clearance_expires == 2.0e9
     assert clearance.host == "comix.to"
     assert clearance.egress_ip == ""  # no-proxy path
+
+
+def test_eval_with_clearance_withholds_the_cookie_when_the_ua_override_was_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PR #384 review: the extract reports the PERSONA UA, so an eval session whose
+    override the browser rejected must not vouch for a (cookie, persona) pairing —
+    it returns ``(value, None)`` (mint-not-ready), never a guessed UA."""
+    from android_solver.cdp import CdpCommandError
+
+    fake = FakeCdp(
+        location_host="comix.to", env_ready=True, cf_present=False, eval_value="DATA"
+    )
+    pipeline = _eval_pipeline(
+        monkeypatch, device=FakeDevice(), clock=FakeClock(), fake=fake
+    )
+
+    def rejecting(ws, method, params=None, *, command_id):  # type: ignore[no-untyped-def]
+        raise CdpCommandError(f"{method} rejected: nope")
+
+    monkeypatch.setattr(service, "cdp_call_checked", rejecting)
+    monkeypatch.setattr(
+        service,
+        "extract_clearance",
+        lambda ws_url, host: ClearanceCookie(value="MINTED-COMIX", expires=2.0e9),
+    )
+    raw = "Mozilla/5.0 (Linux; Android 11; redroid11_x86_64 Build/RD2A.211001.002; wv)"
+    monkeypatch.setattr(service, "webview_user_agent", lambda url, *, http_get: raw)
+
+    value, clearance = pipeline.eval_in_webview(
+        "https://comix.to/", "comix.to", "x()", with_clearance=True
+    )
+
+    assert value == "DATA"  # the eval itself is unaffected
+    assert clearance is None
 
 
 def test_eval_with_clearance_returns_none_when_no_host_cookie(

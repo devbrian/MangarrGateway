@@ -19,11 +19,13 @@ page's UA. Drives the REAL ``AndroidSolvePipeline.solve`` — no adb, device or 
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import pytest
-from android_solver.cdp import ClearanceCookie
-from android_solver.service import AndroidSolvePipeline
+from android_solver.cdp import CdpCommandError, ClearanceCookie
+from android_solver.cdp import cdp_call_checked as real_cdp_call_checked
+from android_solver.service import AndroidSolvePipeline, SolveError
 
 from android_solver import service
 
@@ -77,7 +79,11 @@ class FakeWebView:
         auto_pass: bool = False,
         mint_after_polls: int = 2,
         launch_self_mints: bool = False,
+        override_fails: BaseException | None = None,
     ) -> None:
+        # ``override_fails``: what ``Emulation.setUserAgentOverride`` raises instead of
+        # taking effect (PR #384 review) — the override then never governs any load.
+        self.override_fails = override_fails
         self.device_ua = device_ua
         self.auto_pass = auto_pass
         self.mint_after_polls = mint_after_polls
@@ -149,6 +155,8 @@ class FakeWebView:
         self.methods.append(method)
         if method == "Emulation.setUserAgentOverride":
             assert params is not None
+            if self.override_fails is not None:
+                raise self.override_fails
             self.override = str(params["userAgent"])
         elif method == "Network.clearBrowserCookies":
             self.jar = None
@@ -200,6 +208,7 @@ def _pipeline(
     )
     monkeypatch.setattr(service, "time", FakeClock())
     monkeypatch.setattr(service, "cdp_call", webview.cdp_call)
+    monkeypatch.setattr(service, "cdp_call_checked", webview.cdp_call)
     monkeypatch.setattr(service, "extract_clearance", webview.extract_clearance)
     monkeypatch.setattr(service, "locate_checkbox", lambda ws, **k: (50, 100))
     # /json/version reports the device's DEFAULT UA, never the session override.
@@ -290,27 +299,106 @@ def test_proxied_solve_clears_launch_cookies_and_loads_the_challenge_once_more(
     )
 
 
+_REJECTED = CdpCommandError("Emulation.setUserAgentOverride rejected: nope")
+
+
+@pytest.mark.parametrize("proxy", [None, _PROXY], ids=["direct", "proxied"])
+def test_solve_returns_the_device_ua_when_the_browser_rejects_the_override(
+    monkeypatch: pytest.MonkeyPatch, proxy: dict[str, str] | None
+) -> None:
+    # PR #384 review: a CDP ``error`` response used to read as "override applied", so
+    # the solve returned the persona UA for a challenge that ran under the raw device
+    # UA — the kagane-clearance-rejected pairing bug through a different door. With no
+    # override in force every load ran under the device UA, and that is what is
+    # returned (D-40), on BOTH solve paths.
+    webview = FakeWebView(override_fails=_REJECTED)
+    result = _pipeline(monkeypatch, webview).solve(_CHALLENGE_URL, _HOST, proxy=proxy)
+
+    assert result.user_agent == _RAW_UA
+    assert result.cf_clearance == _bound(result.user_agent)
+    assert set(webview.challenge_loads) == {_RAW_UA}
+    # Nothing was loaded under a different UA, so there is nothing to discard.
+    assert "Network.clearBrowserCookies" not in webview.methods
+
+
+@pytest.mark.parametrize("proxy", [None, _PROXY], ids=["direct", "proxied"])
+def test_solve_mints_nothing_when_the_override_outcome_is_unknown(
+    monkeypatch: pytest.MonkeyPatch, proxy: dict[str, str] | None
+) -> None:
+    # The command was sent but its answer never arrived: the override may or may not be
+    # in force, so no returned UA could be vouched for → no token (PR #384 review).
+    webview = FakeWebView(override_fails=TimeoutError("devtools recv timed out"))
+    with pytest.raises(SolveError, match="UA override outcome unknown"):
+        _pipeline(monkeypatch, webview).solve(_CHALLENGE_URL, _HOST, proxy=proxy)
+    assert webview.taps == 0
+
+
+class _ErrorFrameWs:
+    """A devtools socket whose browser answers every command with an ``error``."""
+
+    def __init__(self) -> None:
+        self._id = 0
+
+    def send(self, payload: str) -> None:
+        self._id = json.loads(payload)["id"]
+
+    def recv(self) -> str:
+        return json.dumps({"id": self._id, "error": {"message": "nope"}})
+
+    def close(self) -> None:
+        return None
+
+
+def test_override_user_agent_reads_a_cdp_error_response_as_not_applied(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The reviewer's exact case, through the REAL ``cdp_call_checked`` framing.
+    pipeline = _pipeline(monkeypatch, FakeWebView())
+    monkeypatch.setattr(service, "cdp_call_checked", real_cdp_call_checked)
+
+    assert (
+        pipeline._override_user_agent(_ErrorFrameWs(), 9222, command_id=12)
+        == "not_applied"
+    )
+
+
 @pytest.mark.parametrize(
-    ("device_ua", "cdp_raises", "expected"),
+    ("device_ua", "override_fails", "expected"),
     [
-        (_RAW_UA, False, True),  # rewritten → override applied
-        (_REAL_DEVICE_UA, False, False),  # nothing to rewrite → no override
-        (_RAW_UA, True, False),  # override call failed → page stays on the device UA
+        (_RAW_UA, None, "applied"),  # rewritten → override confirmed
+        (_REAL_DEVICE_UA, None, "not_needed"),  # nothing to rewrite → no override
+        (_RAW_UA, _REJECTED, "not_applied"),  # browser refused → device UA stays
+        (_RAW_UA, ConnectionError("devtools socket dropped"), "unknown"),
     ],
 )
-def test_override_user_agent_reports_whether_it_applied(
-    monkeypatch: pytest.MonkeyPatch, device_ua: str, cdp_raises: bool, expected: bool
+def test_override_user_agent_reports_which_ua_is_in_force(
+    monkeypatch: pytest.MonkeyPatch,
+    device_ua: str,
+    override_fails: BaseException | None,
+    expected: str,
 ) -> None:
-    webview = FakeWebView(device_ua=device_ua)
+    webview = FakeWebView(device_ua=device_ua, override_fails=override_fails)
     pipeline = _pipeline(monkeypatch, webview)
-    if cdp_raises:
-
-        def boom(*a: Any, **k: Any) -> dict[str, Any]:
-            raise ConnectionError("devtools socket dropped")
-
-        monkeypatch.setattr(service, "cdp_call", boom)
 
     assert (
         pipeline._override_user_agent(object(), 9222, command_id=12)  # type: ignore[arg-type]
-        is expected
+        == expected
     )
+
+
+def test_override_user_agent_sends_nothing_when_the_device_ua_is_unreadable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    webview = FakeWebView()
+    pipeline = _pipeline(monkeypatch, webview)
+
+    def boom(url: str, **kwargs: Any) -> str:
+        raise RuntimeError("/json/version hiccup")
+
+    monkeypatch.setattr(service, "webview_user_agent", boom)
+
+    assert (
+        pipeline._override_user_agent(object(), 9222, command_id=12)  # type: ignore[arg-type]
+        == "not_applied"
+    )
+    assert "Emulation.setUserAgentOverride" not in webview.methods

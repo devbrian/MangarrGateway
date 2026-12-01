@@ -8,8 +8,12 @@ from __future__ import annotations
 
 import json
 
+import pytest
 from android_solver.cdp import (
+    CdpCommandError,
     ClearanceCookie,
+    cdp_call,
+    cdp_call_checked,
     cdp_call_collecting,
     effective_user_agent,
     extract_clearance,
@@ -193,6 +197,23 @@ def test_cdp_call_collecting_returns_events_before_matching_response() -> None:
         {"id": 7, "method": "Runtime.evaluate", "params": {"expression": "1"}}
     ]
     assert ws.frames == [json.dumps(after)]  # frames after the match are not consumed
+
+
+def test_cdp_call_checked_raises_on_an_error_response() -> None:
+    # PR #384 review: ``cdp_call`` flattens a REJECTED command to ``{}`` — the same
+    # value a command that ran returns — so "did it apply" was unanswerable.
+    rejected = {"id": 12, "error": {"code": -32601, "message": "not supported"}}
+    assert cdp_call(_FrameListWs([rejected]), "Emulation.x", command_id=12) == {}
+    with pytest.raises(CdpCommandError, match="not supported"):
+        cdp_call_checked(_FrameListWs([rejected]), "Emulation.x", command_id=12)
+
+
+def test_cdp_call_checked_returns_the_result_of_a_command_that_ran() -> None:
+    ws = _FrameListWs(
+        [{"method": "Page.frameNavigated", "params": {}}, {"id": 12, "result": {}}]
+    )
+    assert cdp_call_checked(ws, "Emulation.x", {"a": 1}, command_id=12) == {}
+    assert ws.sent == [{"id": 12, "method": "Emulation.x", "params": {"a": 1}}]
 
 
 # The exact UA every deployed redroid lane reports (ro.product.model redroid11_x86_64,
