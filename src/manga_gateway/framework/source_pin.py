@@ -85,7 +85,14 @@ class SourcePinnedProxies:
         """
         return self._pins.get(source_key)
 
-    def rotate(self, source_key: str, *, exclude: set[str]) -> PooledProxy | None:
+    def rotate(
+        self,
+        source_key: str,
+        *,
+        exclude: set[str],
+        failed: PooledProxy | None = None,
+        cooldown_seconds: float | None = None,
+    ) -> PooledProxy | None:
         """Cool the current pin down + pin a DIFFERENT proxy for ``source_key``.
 
         Mirrors the per-job rotate-on-failure of ``fetch_image_via_pool`` (PROXY-05):
@@ -96,12 +103,46 @@ class SourcePinnedProxies:
         pool, leaves the source UNPINNED and returns ``None`` — the terminal signal it
         surfaces (e.g. ``SourceError("source_unavailable", ...)``), never re-using a
         known-bad IP.
+
+        Compare-and-swap (261201-39j): ``failed`` is the pin the CALLER failed on.
+        When the current pin is already a different proxy (a concurrent sibling
+        rotated off ``failed`` first and cooled it) and that proxy is not in
+        ``exclude``, the current pin is returned unchanged — no cooldown, no acquire —
+        so N concurrent failures on one pin rotate it ONCE instead of cooling N-1
+        healthy proxies and discarding the clearance minted on the new pin.
+        ``failed=None`` keeps the legacy unconditional rotation. ``cooldown_seconds``
+        overrides the pool's default cooldown for the old pin (placeholder-serving
+        proxies sit out longer, 261201-39j); ``None`` keeps the default. When the pin
+        has already moved off ``failed`` the override is still applied to ``failed``
+        (PR #390 review) — never to the current pin, which is only cooled below when it
+        IS the one being rotated off.
         """
         if self._pool is None:
             return None
+        # ponytail: no lock — this method is sync (no await between read and write) and
+        # the gateway is one event loop (R1); a multi-loop deployment (forbidden by R1)
+        # would need a lock here.
+        current = self._pins.get(source_key)
+        if (
+            failed is not None
+            and cooldown_seconds is not None
+            and (current is None or current.selection_key != failed.selection_key)
+        ):
+            # PR #390 review (261201-39j): a sibling already rotated off ``failed`` with
+            # the default cooldown — extend it to the requested one (``mark_failed``
+            # keeps the later deadline). ``failed`` is not the current pin here.
+            self._pool.mark_failed(failed, cooldown_seconds=cooldown_seconds)
+        if (
+            failed is not None
+            and current is not None
+            and current.selection_key != failed.selection_key
+            and current.selection_key not in exclude
+        ):
+            return current  # a sibling already rotated off ``failed`` — adopt
         old = self._pins.pop(source_key, None)
         if old is not None:
-            self._pool.mark_failed(old)  # cooldown + host:port-only log (T-4im-01)
+            # cooldown + host:port-only log (T-4im-01)
+            self._pool.mark_failed(old, cooldown_seconds=cooldown_seconds)
         acquired = self._pool.acquire(exclude=exclude)
         if acquired is None:
             return None

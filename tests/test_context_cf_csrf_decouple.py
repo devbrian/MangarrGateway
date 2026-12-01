@@ -364,7 +364,13 @@ class _CountingPins:
     def current(self, source_key: str) -> _FakePin | None:
         return self._pin
 
-    def rotate(self, source_key: str, *, exclude: set[str]) -> _FakePin | None:
+    def rotate(
+        self,
+        source_key: str,
+        *,
+        exclude: set[str],
+        failed: object = None,  # 261201-39j CAS kwarg; this fake always rotates
+    ) -> _FakePin | None:
         self.rotate_calls += 1
         if self.rotate_calls > self._available:
             self._pin = None

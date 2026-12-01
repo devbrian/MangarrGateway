@@ -459,6 +459,10 @@ class AndroidSolver:
         # Last-good clearance per source key (the D-35 hold — mirrors the browser
         # solver's persistent-context clearance reuse).
         self._held: dict[str, Clearance] = {}
+        # 261201-39j (D-04/D-40, clearance is per proxy IP): for a solve-search key, the
+        # ``selection_key`` of the pin each held clearance was minted through (None =
+        # minted unpinned). NEVER logged (it carries the proxy username).
+        self._minted_pin: dict[str, str | None] = {}
         # Per-source-key single-flight registry (#296): the in-flight ``_solve`` task
         # for a key, so N concurrent callers for that key share ONE device hit instead
         # of each firing their own against the single serialized redroid (which would
@@ -630,7 +634,7 @@ class AndroidSolver:
             snapshot_expiry = self._expires_at.pop(source_key, None)
         else:
             held = self._held.get(source_key)
-            if held is not None:
+            if held is not None and self._pin_matches(source_key):
                 return held
             if not solve_if_missing:
                 # On-demand peek with nothing held — do NOT block on a sidecar solve.
@@ -639,6 +643,17 @@ class AndroidSolver:
             clearance, expires_at = await self._coalesced_solve(
                 source_key, defer_if_foreground=defer_if_foreground
             )
+            if not self._pin_matches(source_key):
+                # PR #390 review (261201-39j): single-flight is keyed by source only,
+                # so this caller joined (or outlived) a solve that ran through a pin
+                # the source has since rotated off. That clearance is useless on the
+                # current pin — sending it earns a challenge that cools the healthy
+                # new pin. Solve ONCE more through the current pin (same-pin callers
+                # still coalesce); not a loop — a second mismatch is returned as-is
+                # and heals through the D-35 forced re-solve as before.
+                clearance, expires_at = await self._coalesced_solve(
+                    source_key, defer_if_foreground=defer_if_foreground
+                )
         except _SolveBlocked as blocked:
             # Part 3: a Cloudflare block-page window. A failed RE-solve must not surface
             # as a user-facing search failure while a still-valid clearance is cached —
@@ -683,8 +698,8 @@ class AndroidSolver:
         lifetime is unknown/session and the block window is short relative to a real
         clearance, so serving it beats failing — the reactive 403 self-heal re-solves
         once the window clears. The token is NEVER logged (T-10-04)."""
-        if snapshot is None:
-            return None
+        if snapshot is None or not self._pin_matches(source_key):
+            return None  # 261201-39j: never restore an old-IP clearance on a new pin
         if snapshot_expiry is not None and snapshot_expiry <= time.time():
             # The cached clearance has itself lapsed — nothing safe to serve.
             return None
@@ -1209,10 +1224,16 @@ class AndroidSolver:
         # is set it OVERRIDES the global ``self._proxy``; a non-opted source keeps the
         # global (PROXY-06 / D-07). The dict carries creds via ``as_solve_dict`` and is
         # passed VERBATIM, NEVER logged (T-16-03 / T-10-04).
-        if source_key in self._solve_search_keys and self._source_pins is not None:
+        track_pin = (
+            source_key in self._solve_search_keys and self._source_pins is not None
+        )
+        minted_through: str | None = None
+        if track_pin:
+            assert self._source_pins is not None
             pin = self._source_pins.current(source_key)
             if pin is not None:
                 body["proxy"] = pin.as_solve_dict()
+                minted_through = pin.selection_key
         # LANE-02 (Plan 15-04): drive this lane's own redroid device. Gated like proxy —
         # ``None`` (single-lane collapse) sends NO ``target`` key (byte-for-byte today).
         if self._adb_target is not None:
@@ -1247,6 +1268,10 @@ class AndroidSolver:
         # Part 4: a successful mint clears any block-window backoff for this key — the
         # window has cleared, so the refresh loop / 403 self-heal may re-solve freely.
         self._block_until.pop(source_key, None)
+        if track_pin:
+            # 261201-39j: bind the new clearance to the IP that earned it. A failed
+            # solve records nothing, so a restored snapshot keeps its original pin.
+            self._minted_pin[source_key] = minted_through
         # Log the solve event only — never the token value (T-10-04).
         _log.info("AndroidSolver minted clearance for source %r", source_key)
         return (clearance, expires_at)
@@ -1354,7 +1379,24 @@ class AndroidSolver:
         if source_key not in self._held:
             return False
         expiry = self._expires_at.get(source_key)
-        return expiry is None or expiry > time.time()
+        return (expiry is None or expiry > time.time()) and self._pin_matches(
+            source_key
+        )
+
+    def _pin_matches(self, source_key: str) -> bool:
+        """True unless a solve-search key's held clearance was minted on another pin.
+
+        261201-39j (D-04/D-40): a ``cf_clearance`` is valid only from the proxy IP that
+        earned it, so after a pin rotation the old-IP clearance must be neither served,
+        restored through a block window, nor treated as valid. Keys outside
+        ``_solve_search_keys`` (comix, kagane, mangaball, the eval path) always match.
+        Reads only ``current`` (the one method every pin-store shape exposes).
+        """
+        if source_key not in self._solve_search_keys or self._source_pins is None:
+            return True
+        pin = self._source_pins.current(source_key)
+        current = pin.selection_key if pin is not None else None
+        return self._minted_pin.get(source_key) == current
 
     # ───────────────────────────── in-WebView eval ────────────────────────────
 

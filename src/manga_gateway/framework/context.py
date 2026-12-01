@@ -66,6 +66,13 @@ _log = logging.getLogger("manga_gateway")
 # pinning (STEP B) was layered on top of it.
 _ACTIVE_PROXY: ContextVar[PooledProxy | None] = ContextVar("active_proxy", default=None)
 
+# 261201-39j: the search pin that served the LAST successful request in this task
+# (None when it went out unpinned). Deliberately NOT reset by ``_request_response`` so
+# the awaiting caller in the same task (the engine's per-page ``_one``) can read which
+# IP served a page and rotate the pin off it when the bytes are a placeholder. Each
+# page runs in its own TaskGroup task, so concurrent pages never see each other's pin.
+_SERVED_PIN: ContextVar[PooledProxy | None] = ContextVar("served_pin", default=None)
+
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
@@ -85,6 +92,18 @@ if TYPE_CHECKING:
 
 # Permanent (non-retryable) upstream statuses — STOP, do not retry (Pattern 3).
 _PERMANENT_STATUSES = (401, 403, 404)
+
+
+class _PinSolveFailed(Exception):
+    """A Cloudflare solve could not clear the request's PINNED proxy (261201-39j).
+
+    Control-flow signal only: raised while this request's search pin is active (the
+    solver raised, or a CF challenge survived the forced re-solve) and caught by the
+    rotation loop in ``SourceContext._request_response``, which rotates the pin (or,
+    inside the origin-block retry, by that retry's own loop — PR #390 review). It
+    never escapes ``_request_response`` — a spent budget becomes a ``SourceError``.
+    """
+
 
 # Phase-13 best-effort budget for external-tracker link resolution (D-03). 5.0s
 # comfortably covers a normal detail GET + one short tenacity backoff while leaving
@@ -363,7 +382,7 @@ class SourceContext:
         return self._antibot.startswith("cloudflare") and self._solver is not None
 
     async def _clearance_kwargs(
-        self, *, force_cf: bool, force_csrf: bool
+        self, *, force_cf: bool, force_csrf: bool, pinned: bool = False
     ) -> dict[str, Any]:
         """Build the per-request ``headers=`` kwarg from BOTH credential seams.
 
@@ -409,9 +428,16 @@ class SourceContext:
             solve_if_missing = not (
                 self._cloudflare_challenge_optional and not force_cf
             )
-            clearance = await self._call_solver(
-                force_resolve=force_cf, solve_if_missing=solve_if_missing
-            )
+            try:
+                clearance = await self._call_solver(
+                    force_resolve=force_cf, solve_if_missing=solve_if_missing
+                )
+            except Exception as exc:
+                # 261201-39j: a solve that fails on THIS request's pinned proxy is a
+                # rotation signal (the IP may never clear); unpinned → unchanged.
+                if pinned:
+                    raise _PinSolveFailed from exc
+                raise
             if clearance is not None:
                 headers["User-Agent"] = clearance.user_agent
                 cookie_parts.extend(
@@ -1096,13 +1122,14 @@ class SourceContext:
             # ``mark_failed`` cools it down, so the NEXT request's ``_set_search_pin``
             # also rides the new pin. No per-rotation reset token is needed: the outer
             # ``finally`` resets ``pin_token``, discarding the intermediate sets.
-            # ponytail: concurrent requests failing on the same dead pin may each
-            # rotate and briefly cool a good proxy (same race as D-08); upgrade = only
-            # rotate while ``current(source_key)`` is still the failed pin.
+            # 261201-39j: ``rotate(failed=old)`` is a compare-and-swap, so concurrent
+            # failures on one pin rotate it ONCE — stragglers adopt the sibling's new
+            # pin, and their CF challenges on that shared pin coalesce into the
+            # AndroidSolver's single-flight ``_coalesce`` solve.
             tried: set[str] = set()
             while True:
                 try:
-                    return await self._reconcile_request(
+                    resp = await self._reconcile_request(
                         url,
                         params=params,
                         limited=limited,
@@ -1112,22 +1139,40 @@ class SourceContext:
                         extra_headers=extra_headers,
                         op=op,
                         bucket=bucket,
+                        pinned=pin_token is not None,
                     )
-                except httpx.TransportError as exc:
+                    _SERVED_PIN.set(
+                        _ACTIVE_PROXY.get() if pin_token is not None else None
+                    )
+                    return resp
+                except (httpx.TransportError, _PinSolveFailed) as exc:
+                    # 261201-39j: a failed CF solve on the pin rotates it too, sharing
+                    # the transport-error ``tried`` budget and the CAS ``rotate``.
                     old = _ACTIVE_PROXY.get()
                     if pin_token is None or old is None:
                         raise  # no pin → unchanged; tenacity sees the raw error
                     tried.add(old.selection_key)
-                    if len(tried) >= self._image_proxy_max_attempts:
-                        raise
-                    assert self._source_pins is not None  # a pin token implies pins
-                    new_pin = self._source_pins.rotate(self._source_key, exclude=tried)
-                    if new_pin is None:
-                        raise  # pool exhausted — surface the last transport error
+                    new_pin = None
+                    if len(tried) < self._image_proxy_max_attempts:
+                        assert self._source_pins is not None  # pin token implies pins
+                        new_pin = self._source_pins.rotate(
+                            self._source_key, failed=old, exclude=tried
+                        )
+                    if new_pin is None:  # budget spent or pool exhausted
+                        if isinstance(exc, _PinSolveFailed):
+                            # Non-retryable, so tenacity cannot multiply the budget.
+                            raise SourceError(
+                                "source_unavailable",
+                                "Cloudflare clearance could not be minted on the "
+                                "pinned proxy (rotation budget spent)",
+                            ) from exc
+                        raise  # surface the last transport error unchanged
                     _log.info(
-                        "search proxy %s failed (%s) — rotating to %s",
-                        old.identity,
-                        type(exc).__name__,
+                        "search proxy %s failed (%s) — pin rotated, now on %s",
+                        old.identity,  # host:port only — NEVER creds (T-39j-01)
+                        "solve failed"
+                        if isinstance(exc, _PinSolveFailed)
+                        else type(exc).__name__,
                         new_pin.identity,
                     )
                     _ACTIVE_PROXY.set(new_pin)
@@ -1165,6 +1210,48 @@ class SourceContext:
             return None  # pool exhausted/disabled — egress unpinned
         return _ACTIVE_PROXY.set(pin)
 
+    @staticmethod
+    def served_pin() -> PooledProxy | None:
+        """The search pin that served this task's last successful request, or None.
+
+        261201-39j: read by the job engine right after a page fetch (same task) so a
+        placeholder page can be traced to the proxy IP that served it.
+        """
+        return _SERVED_PIN.get()
+
+    def rotate_pin_off_placeholder(
+        self, served: PooledProxy | None, *, cooldown_seconds: float
+    ) -> None:
+        """Rotate the source pin off ``served``, a proxy that served placeholder bytes.
+
+        261201-39j: mangadot serves its "Read at …" placeholder keyed on the proxy IP
+        too, so the job engine calls this when a job fails the placeholder guard
+        (PR #384). ``served`` (from :meth:`served_pin`) is cooled for
+        ``cooldown_seconds`` and the pin moves off it via the CAS ``rotate``, so N
+        concurrent failing jobs rotate once and the NEXT job egresses elsewhere. The
+        held clearance for the old IP is not reused on the new pin (AndroidSolver
+        ``_pin_matches``). No-op for a source not routed through the pin, or when the
+        page went out unpinned (the image-pool path never sets a search pin).
+        """
+        if (
+            served is None
+            or not self._solve_search_via_proxy_pool
+            or self._source_pins is None
+        ):
+            return
+        new_pin = self._source_pins.rotate(
+            self._source_key,
+            failed=served,
+            exclude={served.selection_key},
+            cooldown_seconds=cooldown_seconds,
+        )
+        _log.warning(
+            "proxy %s served placeholder pages (source=%s) — pin now on %s",
+            served.identity,  # host:port only — NEVER creds (T-39j-01)
+            self._source_key,
+            new_pin.identity if new_pin is not None else "none (pool exhausted)",
+        )
+
     async def _reconcile_request(
         self,
         url: str,
@@ -1177,13 +1264,16 @@ class SourceContext:
         extra_headers: dict[str, str] | None = None,
         op: str = "request",
         bucket: Literal["default", "download"] = "default",
+        pinned: bool = False,
     ) -> httpx.Response:
         """The send + CF/CSRF reconcile + permanent-4xx STOP body of a single request.
 
         Split out of :meth:`_request_response` so the opted-in search pin (set/reset by
         the caller around this whole body) covers the initial send, the forced reconcile
         retries, AND the Task-3 D-08 rotation retry from ONE choke point. Behaviour is
-        byte-for-byte the pre-split path for every non-opted caller.
+        byte-for-byte the pre-split path for every non-opted caller. ``pinned``
+        (261201-39j) is True only while this request's search pin is active: a solve
+        failure then raises ``_PinSolveFailed`` so the caller rotates the pin.
         """
         resp = await self._send(
             url,
@@ -1197,6 +1287,7 @@ class SourceContext:
             extra_headers=extra_headers,
             op=op,
             bucket=bucket,
+            pinned=pinned,
         )
         # Issue #172: do NOT pre-gate on ``status_code == 403``. ``is_cf_challenge``
         # recognizes Cloudflare 503 interstitials as challenges too, and it carries
@@ -1237,6 +1328,7 @@ class SourceContext:
                 extra_headers=extra_headers,
                 op=op,
                 bucket=bucket,
+                pinned=pinned,
             )
             # debug comix-recent-403 follow-up: distinguish "the re-solve could not
             # clear Cloudflare" from a plain post-refresh 403. When a CF challenge
@@ -1256,6 +1348,10 @@ class SourceContext:
                     op,
                     resp.status_code,
                 )
+                if pinned:
+                    # 261201-39j: a fresh solve on this pinned IP still could not
+                    # clear it → rotate the pin rather than fail on the same IP.
+                    raise _PinSolveFailed
         if resp.status_code in _PERMANENT_STATUSES:
             # D-03 (260620-5yq): a WAF "malicious payload" 403 is a recoverable
             # false positive the SOURCE owns (strip the trigger token + retry), so
@@ -1301,6 +1397,7 @@ class SourceContext:
                     op=op,
                     bucket=bucket,
                     status=resp.status_code,
+                    pinned=pinned,
                 )
             raise SourceError(
                 "source_unavailable",
@@ -1323,6 +1420,7 @@ class SourceContext:
         op: str,
         bucket: Literal["default", "download"],
         status: int,
+        pinned: bool = False,
     ) -> httpx.Response:
         """D-08 origin-403 recovery: rotate the pin + re-solve on the new IP + retry.
 
@@ -1343,14 +1441,24 @@ class SourceContext:
         tried IN PLACE upstream (cheap re-solve); only a surviving non-CF origin-403
         reaches here, so the order composes (cheap CF re-solve first, expensive rotate
         only if it survives).
+
+        PR #390 review (261201-39j): a FAILED forced solve on a replacement pin spends
+        one iteration of THIS loop and rotates again — it never reaches the caller's
+        rotation loop, so the two budgets cannot multiply. ``pinned`` is the caller's
+        search-pin state: on success the replacement stays the task's active proxy so
+        the caller records the proxy that actually served the response.
         """
         assert self._source_pins is not None  # caller gated this
         tried: set[str] = set()
-        current = _ACTIVE_PROXY.get()
-        if current is not None:
-            tried.add(current.selection_key)
+        # 261201-39j: the pin this request last tried, passed as ``failed=`` so
+        # concurrent origin-403s on one pin rotate it once (stragglers adopt).
+        last = _ACTIVE_PROXY.get()
+        if last is not None:
+            tried.add(last.selection_key)
         for _ in range(self._image_proxy_max_attempts):
-            new_pin = self._source_pins.rotate(self._source_key, exclude=tried)
+            new_pin = self._source_pins.rotate(
+                self._source_key, failed=last, exclude=tried
+            )
             if new_pin is None:
                 # Pool exhausted — never re-use a known-bad IP (T-4im-03 terminal).
                 raise SourceError(
@@ -1359,6 +1467,7 @@ class SourceContext:
                     status=status,
                 )
             tried.add(new_pin.selection_key)
+            last = new_pin
             token = _ACTIVE_PROXY.set(new_pin)
             try:
                 # force_cf=True: re-mint clearance on the NEW pin (D-05) + retry through
@@ -1375,7 +1484,19 @@ class SourceContext:
                     extra_headers=extra_headers,
                     op=op,
                     bucket=bucket,
+                    pinned=True,  # the solve below runs through ``new_pin``
                 )
+            except _PinSolveFailed:
+                # PR #390 review (261201-39j): the replacement IP could not be cleared
+                # — previously the raw solver error escaped here. Rotate again inside
+                # this loop's own budget (the next ``rotate(failed=last)`` cools it).
+                _log.info(
+                    "solve failed on %s (source=%s op=%s) — rotating pin again",
+                    new_pin.identity,  # host:port only — NEVER creds (T-16-03)
+                    self._source_key,
+                    op,
+                )
+                continue
             finally:
                 _ACTIVE_PROXY.reset(token)
             # The survivor is already the singleton's ``current(source_key)`` (rotate
@@ -1383,6 +1504,12 @@ class SourceContext:
             # no dangling contextvar set needed (the response below is already fetched).
             if resp.status_code not in _PERMANENT_STATUSES:
                 resp.raise_for_status()  # 5xx → retried by tenacity
+                if pinned:
+                    # PR #390 review (261201-39j): ``new_pin`` served this response, so
+                    # the caller must record IT as the served pin (not the blocked pin
+                    # the ``finally`` above restored). The caller's ``finally`` resets
+                    # its own token, discarding this set.
+                    _ACTIVE_PROXY.set(new_pin)
                 return resp
             # Still blocked → if it is ANOTHER origin block, keep rotating; otherwise
             # the new IP hit a different terminal 4xx (e.g. a 404) — stop rotating.
@@ -1458,6 +1585,7 @@ class SourceContext:
         extra_headers: dict[str, str] | None = None,
         op: str = "request",
         bucket: Literal["default", "download"] = "default",
+        pinned: bool = False,
     ) -> httpx.Response:
         """Inject credentials (D-02/D-40) and issue ONE request (gated iff ``limited``).
 
@@ -1473,7 +1601,9 @@ class SourceContext:
         to a no-op, and ``_emit_http`` swallows any collector-side error so a
         metric failure can never break search/download (T-08-15).
         """
-        kwargs = await self._clearance_kwargs(force_cf=force_cf, force_csrf=force_csrf)
+        kwargs = await self._clearance_kwargs(
+            force_cf=force_cf, force_csrf=force_csrf, pinned=pinned
+        )
         # Pass ``params`` to httpx ONLY when NON-EMPTY. httpx treats ``params=`` as
         # the COMPLETE query and REPLACES any query already present on ``url`` — so
         # an EMPTY dict (``get_json``/``get_json_plain(url)`` forward ``**params``
