@@ -184,10 +184,15 @@ _EGRESS_ECHO_URL = "https://api.ipify.org"
 _EGRESS_NAV_CMD_ID = 40
 _EGRESS_READ_CMD_ID = 41
 # 261101-plw: ``Emulation.setUserAgentOverride`` issued right after ``Page.enable`` on
-# every CDP session (solve / eval / fetch-images) so no navigation ever leaves the
-# device under the WAF-blocked ``redroid11_x86_64`` UA (``cdp.effective_user_agent``).
+# every CDP session (solve / eval / fetch-images) so every LATER navigation runs under
+# the rewritten UA, not the WAF-blocked ``redroid11_x86_64`` one
+# (``cdp.effective_user_agent``). The override is CDP-session-scoped (lifted when the
+# websocket closes) and does not reach the page ALREADY loaded — the solve's ``am
+# start`` launch went out under the raw UA, so the solve clears what that load set and
+# re-navigates (kagane-clearance-rejected).
 _UA_OVERRIDE_CMD_ID = 12
 _CHALLENGE_RENAV_CMD_ID = 42
+_RAW_UA_COOKIES_CLEAR_CMD_ID = 44
 _EGRESS_READ_TIMEOUT_S = 15.0
 _EGRESS_READ_JS = "document.body.innerText"
 
@@ -1541,7 +1546,35 @@ class AndroidSolvePipeline:
             try:
                 cdp_call(ws, "Page.enable", command_id=10)
                 cdp_call(ws, "DOM.enable", command_id=11)
-                self._override_user_agent(ws, port, command_id=_UA_OVERRIDE_CMD_ID)
+                ua_overridden = self._override_user_agent(
+                    ws, port, command_id=_UA_OVERRIDE_CMD_ID
+                )
+                if ua_overridden:
+                    # kagane-clearance-rejected: the ``am start`` launch above already
+                    # requested the challenge under the RAW device UA; the override only
+                    # governs LATER requests. On the direct path nothing re-navigated,
+                    # so the challenge rendered under the raw UA and completed under the
+                    # persona UA, and the cf_clearance it minted was honoured under
+                    # NEITHER — while this solve returns the persona UA (the minted-UA
+                    # reader below). Every gateway request then 403'd (live 2026-12-01).
+                    # Discard whatever the raw-UA load set (the jar is cold after
+                    # ``force_stop_and_clear`` — anything in it came from that load,
+                    # e.g. an auto-passed raw-bound cf_clearance that
+                    # ``_host_already_cleared`` would otherwise hand back), then re-run
+                    # the challenge under the persona UA. The proxied path re-navigates
+                    # after its egress-verify.
+                    cdp_call(
+                        ws,
+                        "Network.clearBrowserCookies",
+                        command_id=_RAW_UA_COOKIES_CLEAR_CMD_ID,
+                    )
+                    if not expected_egress_ip:
+                        cdp_call(
+                            ws,
+                            "Page.navigate",
+                            {"url": challenge_url},
+                            command_id=_CHALLENGE_RENAV_CMD_ID,
+                        )
                 if expected_egress_ip:
                     # Req 3 / T-11-01: prove the WebView egresses through the verified
                     # proxy IP BEFORE tapping — a silently-bypassed proxy must NOT mint
@@ -1964,15 +1997,23 @@ class AndroidSolvePipeline:
 
     def _override_user_agent(
         self, ws: WebSocketLike, port: int, *, command_id: int
-    ) -> None:
+    ) -> bool:
         """Navigate under the emulator-model-rewritten UA (261101-plw).
 
         Reads the device UA from ``/json/version`` and, when
         :func:`effective_user_agent` changes it, issues
         ``Emulation.setUserAgentOverride`` on ``ws`` BEFORE any ``Page.navigate``.
         Best-effort: a UA read/override hiccup logs and proceeds under the device UA
-        rather than failing the op (the minted-UA readers apply the same rewrite, so
-        the D-40 binding stays consistent either way).
+        rather than failing the op. (Caveat: the minted-UA readers always apply the
+        rewrite, so after such a hiccup the returned UA is the persona while the page
+        ran under the device UA — a logged, pre-existing edge, not the common path.)
+
+        Returns ``True`` only when the override was actually applied, i.e. the page
+        that is ALREADY loaded was requested under a DIFFERENT (raw device) UA than
+        every request from now on. The override only governs later navigations, so a
+        caller whose page was loaded before this call (the solve's ``am start``
+        launch) must re-navigate for the challenge to run under the persona UA
+        (kagane-clearance-rejected).
         """
         try:
             raw = webview_user_agent(
@@ -1980,7 +2021,7 @@ class AndroidSolvePipeline:
             )
             ua = effective_user_agent(raw)
             if not ua or ua == raw:
-                return
+                return False
             cdp_call(
                 ws,
                 "Emulation.setUserAgentOverride",
@@ -1989,6 +2030,8 @@ class AndroidSolvePipeline:
             )
         except Exception:  # noqa: BLE001 — never fail a solve over the UA override
             _log.warning("webview UA override skipped", exc_info=True)
+            return False
+        return True
 
     def _discover_page_ws(self, port: int) -> str:
         payload = self._http_get(
