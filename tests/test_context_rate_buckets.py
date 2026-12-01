@@ -34,6 +34,8 @@ from manga_gateway.framework.context import SourceContext
 from manga_gateway.framework.ratelimit import RateLimiter
 from manga_gateway.framework.session import SessionManager
 from manga_gateway.handles.store import HandleStore
+from manga_gateway.metrics.collector import Collector, set_collector
+from manga_gateway.metrics.store import InMemoryStore
 
 # ───────────────────────────── transport fake ──────────────────────────────
 
@@ -289,3 +291,29 @@ async def test_engine_context_wires_image_rate_limit_per_second() -> None:
         1,
     )
     assert plain_ctx._image_limiter is None
+
+
+@pytest.mark.asyncio
+async def test_image_bucket_waits_roll_up_under_their_own_op() -> None:
+    """261201-ej5: image waits emit ``acquire:image``; other buckets keep ``acquire``.
+
+    Job-path events carry no source attribution, so the op label is the only way to
+    tell the image throttle apart in the rollups.
+    """
+    store = InMemoryStore(slow_factor=3.0)
+    set_collector(Collector(store))
+    try:
+        # Image rate 20/s: the 21st call waits ~50 ms (over the 5 ms emit threshold).
+        img = _ctx(image_rate_limit_per_second=20)
+        for _ in range(21):
+            await img.get_bytes_plain_with_headers(_IMG, bucket="image")
+        # A 1-token-per-0.1 s primary: the 2nd limited call blocks ~0.1 s.
+        api = _ctx()
+        api._limiter = RateLimiter().for_source("ej5-api", 1, time_period=0.1)
+        for _ in range(2):
+            await api.get_bytes_plain_with_headers(_IMG, limited=True)
+    finally:
+        set_collector(None)
+    ops = {row["op"] for row in store.rollups()}
+    assert "acquire:image" in ops
+    assert "acquire" in ops

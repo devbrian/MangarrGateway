@@ -1691,7 +1691,12 @@ class SourceContext:
             wait_start = time.perf_counter()
             async with selected:  # gate at CALL SITE (aiolimiter caveat)
                 wait_ms = (time.perf_counter() - wait_start) * 1000.0
-                self._emit_limiter_wait(wait_ms)
+                # 261201-ej5: job-path events carry no source attribution, so a
+                # separate op is the only way to tell the image throttle apart in
+                # the rollups; every other bucket keeps ``acquire``.
+                self._emit_limiter_wait(
+                    wait_ms, "acquire:image" if bucket == "image" else "acquire"
+                )
                 return await self._send_emitting(
                     method, url, op=op, attempt=attempt, **kwargs
                 )
@@ -1815,7 +1820,7 @@ class SourceContext:
             pass
 
     @staticmethod
-    def _emit_limiter_wait(wait_ms: float) -> None:
+    def _emit_limiter_wait(wait_ms: float, op: str = "acquire") -> None:
         """Emit ``limiter-wait`` only when the acquire actually blocked (Open Q2)."""
         if wait_ms < _LIMITER_WAIT_EMIT_THRESHOLD_MS:
             return
@@ -1823,7 +1828,7 @@ class SourceContext:
         if collector is None:
             return
         try:
-            collector.emit_limiter_wait(duration_ms=wait_ms)
+            collector.emit_limiter_wait(duration_ms=wait_ms, op=op)
         except Exception:  # noqa: BLE001 — a metric failure must never break a request
             pass
 

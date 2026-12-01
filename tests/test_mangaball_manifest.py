@@ -275,18 +275,33 @@ async def test_fetch_image_sends_mangaball_referer() -> None:
 
     class _ImgCtx:
         def __init__(self) -> None:
-            self.fetched: list[tuple[str, dict[str, str] | None]] = []
+            self.fetched: list[tuple[str, dict[str, str] | None, str]] = []
 
         async def get_bytes_plain_with_headers(
-            self, url: str, *, extra_headers: dict[str, str] | None = None
+            self,
+            url: str,
+            *,
+            extra_headers: dict[str, str] | None = None,
+            bucket: str = "default",
         ) -> tuple[bytes, httpx.Headers]:
-            self.fetched.append((url, extra_headers))
+            self.fetched.append((url, extra_headers, bucket))
             return b"JPEGDATA", httpx.Headers()
 
     ctx = _ImgCtx()
     data = await MangaBallSource().fetch_image(_LIVE_RED_BLUE_URL, ctx)  # type: ignore[arg-type]
     assert data == b"JPEGDATA"
-    assert ctx.fetched == [(_LIVE_RED_BLUE_URL, {"Referer": "https://mangaball.com/"})]
+    # 261201-ej5: the httpx leg rides the source's short-window image bucket.
+    assert ctx.fetched == [
+        (_LIVE_RED_BLUE_URL, {"Referer": "https://mangaball.com/"}, "image")
+    ]
+
+
+def test_image_rate_limit_is_8_per_second_and_caps_is_unchanged() -> None:
+    """261201-ej5: 8/s image bucket; /caps still advertises only the API rate."""
+    assert MangaBallSource.image_rate_limit_per_second == 8
+    cap = MangaBallSource.source_cap().model_dump(by_alias=True, mode="json")
+    assert cap["rateLimitPerMinute"] == 480
+    assert not [k for k in cap if "image" in k.lower()]
 
 
 # ──────── challenged-zone WebView images (261003-mangaball-webview-images) ────────
@@ -332,12 +347,16 @@ class _WebviewCtx(_FakeCtxForManifest):
         super().__init__(detail)
         if solver is not None:
             self._solver = solver
-        self.fetched: list[tuple[str, dict[str, str] | None]] = []
+        self.fetched: list[tuple[str, dict[str, str] | None, str]] = []
 
     async def get_bytes_plain_with_headers(
-        self, url: str, *, extra_headers: dict[str, str] | None = None
+        self,
+        url: str,
+        *,
+        extra_headers: dict[str, str] | None = None,
+        bucket: str = "default",
     ) -> tuple[bytes, httpx.Headers]:
-        self.fetched.append((url, extra_headers))
+        self.fetched.append((url, extra_headers, bucket))
         return b"HTTPX", httpx.Headers()
 
 
@@ -372,7 +391,7 @@ async def test_zone2_chapter_makes_no_solver_call_and_uses_referer() -> None:
     assert await src.fetch_manifest("a" * 24, ctx) == urls  # type: ignore[arg-type]
     assert await src.fetch_image(urls[0], ctx) == b"HTTPX"  # type: ignore[arg-type]
     assert solver.calls == []
-    assert ctx.fetched == [(urls[0], {"Referer": "https://mangaball.com/"})]
+    assert ctx.fetched == [(urls[0], {"Referer": "https://mangaball.com/"}, "image")]
 
 
 @pytest.mark.asyncio

@@ -383,6 +383,16 @@ class MangaBallSource(Source):
     # 3 mirrors the mangadot precedent (#101); the job manager clamps it to the
     # global max_concurrent_chapters. (This override governs downloads, not search.)
     max_concurrent_jobs = 3
+    # 261201-ej5 short-window image bucket (shared by ALL concurrent MangaBall jobs —
+    # the throttle is per egress IP and images go out direct). 2026-12-01 direct ramp
+    # against ``chikorita.red-and-blue.net`` through 2 residential proxies,
+    # concurrency 8, ``Referer: https://mangaball.com/``: clean at 480 and 600/min;
+    # first 429 at 660/min after ~121 requests; every 429 carried ``Retry-After: 10``
+    # — ~120 req / 10 s per IP, a hard throttle with flat latency up to the limit.
+    # 8/s is 80% of the highest clean rate; worst 10 s window = 8 burst + 80 = 88.
+    # Incident: 39 jobs 429'd during a ~270-chapter redownload (unbounded before).
+    # The WebView-zone images are batched by the sidecar and are NOT covered.
+    image_rate_limit_per_second = 8
     # Cloudflare ESCALATION (debug mangaball-cloudflare-csrf-243, 2026-06-15):
     # MangaBall enabled a SITE-WIDE managed challenge (``cf-mitigated: challenge``),
     # so ``antibot`` flipped "none" → "cloudflare", routing every data call through the
@@ -838,8 +848,9 @@ class MangaBallSource(Source):
         261003-mangaball-api-v2: the CDN hotlink-blocks a bare GET (403), so the
         reader's ``Referer: https://mangaball.com/`` is required —
         ``get_bytes_plain_with_headers`` carries it (comix precedent). No decrypt;
-        the response headers are discarded. Bounded by the per-job semaphore, NOT the
-        per-source API limiter.
+        the response headers are discarded. Bounded by the per-job semaphore and
+        (httpx leg only) the source's image bucket — 8/s shared by all jobs,
+        261201-ej5 — but NEVER by the per-source API limiter.
 
         Challenged-zone URLs (261003-mangaball-webview-images) are served from the
         ``fetch_manifest`` stash; a miss (eviction, restart, or the engine's
@@ -856,7 +867,7 @@ class MangaBallSource(Source):
                 )
             return webview_data
         data, _headers = await ctx.get_bytes_plain_with_headers(
-            url, extra_headers=_IMAGE_FETCH_HEADERS
+            url, extra_headers=_IMAGE_FETCH_HEADERS, bucket="image"
         )
         return data
 
