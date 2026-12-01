@@ -31,6 +31,7 @@ the sidecar image needs no web-framework dependency.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import hmac
 import ipaddress
 import json
@@ -203,6 +204,13 @@ _UA_OVERRIDE_CMD_ID = 12
 #   ``unknown``     the command was sent but its response never arrived, so it may or
 #                   may not be in force → no UA can be truthfully reported.
 _UaOverride = Literal["applied", "not_needed", "not_applied", "unknown"]
+
+
+class _Unread:
+    """Sentinel type: the cookie jar was not (or could not be) read."""
+
+
+_UNREAD = _Unread()
 _CHALLENGE_RENAV_CMD_ID = 42
 _RAW_UA_COOKIES_CLEAR_CMD_ID = 44
 _EGRESS_READ_TIMEOUT_S = 15.0
@@ -541,6 +549,13 @@ class AndroidSolvePipeline:
 
         self._ws_factory: WebSocketFactory = ws_factory or _default_ws_factory
         self._http_get: HttpGetter = http_get or _default_http_get
+        # PR #384 review (round 2): host → digest of the ``cf_clearance`` this
+        # pipeline SAW being issued inside an eval session whose persona override was
+        # confirmed. The eval path may only pair a jar cookie with the persona UA when
+        # it is that cookie (D-40) — see ``_persona_issued_clearance``. A digest, not
+        # the token (T-10-01); in-memory, so a sidecar restart forgets it and the next
+        # in-session issue re-learns it.
+        self._persona_issued: dict[str, str] = {}
 
     def health(self) -> bool:
         """Readiness probe: redroid is reachable AND Android has finished booting.
@@ -884,6 +899,7 @@ class AndroidSolvePipeline:
                     ws, port, command_id=_UA_OVERRIDE_CMD_ID
                 )
                 navigated_away = False
+                jar_before: str | None | _Unread = _UNREAD
                 if expected_egress_ip:
                     # Req 3 / T-11-01 parity: prove the WebView egresses through the
                     # verified proxy IP BEFORE running the eval. Fix A (bug 4 cause #1):
@@ -927,6 +943,12 @@ class AndroidSolvePipeline:
                     # Re-navigation required (wrong page/host, or the egress-verify
                     # navigated the page away). comix re-challenges the fresh load,
                     # so clear it with /solve's tap machinery before hydrating.
+                    if with_clearance and ua_override == "applied":
+                        # PR #384 review (round 2): remember what the jar held BEFORE
+                        # this persona-session load, so a cookie issued DURING it can
+                        # be told from one that predates it. A read only — the jar,
+                        # the page and the warm state are untouched.
+                        jar_before = self._jar_clearance(ws_url, host)
                     cdp_call(
                         ws,
                         "Page.navigate",
@@ -982,6 +1004,10 @@ class AndroidSolvePipeline:
                 clearance = self._extract_clearance_after_eval(
                     ws_url, host, port, expected_egress_ip
                 )
+                if ua_override == "applied":
+                    clearance = self._persona_issued_clearance(
+                        host, clearance, jar_before
+                    )
                 return (value, clearance)
             finally:
                 ws.close()
@@ -1172,6 +1198,57 @@ class AndroidSolvePipeline:
             else:
                 out.append({"url": url, "status": 200, "error": "body unavailable"})
         return out
+
+    def _jar_clearance(self, ws_url: str, host: str) -> str | None | _Unread:
+        """The jar's host-scoped ``cf_clearance`` VALUE, ``None`` if absent, or
+        :data:`_UNREAD` when the read failed (then nothing can be proven fresh)."""
+        try:
+            cookie = extract_clearance(ws_url, host)
+        except Exception:  # noqa: BLE001 — an unreadable jar only withholds the cookie
+            _log.warning("pre-nav clearance read failed for host %s", host)
+            return _UNREAD
+        return cookie.value if cookie is not None else None
+
+    def _persona_issued_clearance(
+        self,
+        host: str,
+        clearance: SolveResult | None,
+        jar_before: str | None | _Unread,
+    ) -> SolveResult | None:
+        """``clearance`` iff its cookie is KNOWN to have been issued under the persona.
+
+        PR #384 review (round 2). The eval extract reports the PERSONA UA, but the
+        cookie it reads may predate this CDP session's override: ``_ensure_webview_
+        alive`` relaunches with ``am start`` (raw device UA) and the SPA can reload
+        itself between sessions (the override is session-scoped), so a page that is
+        already cleared + hydrated — the warm fast path, which is KEPT — can carry a
+        raw-UA cookie. The jar is never cleared here (a page-holder's warm state must
+        survive), so provenance is established by observation instead:
+
+          * a cookie whose value CHANGED across this session's persona-override load
+            (``jar_before`` → now) was set by a response to a persona-UA request →
+            remembered as persona-issued and returned;
+          * a cookie this pipeline already remembers as persona-issued is returned
+            (the warm fast path keeps returning the same cookie);
+          * anything else is WITHHELD (``None`` = the gateway's "mint not ready"; it
+            holds no clearance and retries on its next prime / 403 re-clear). It
+            self-heals the next time Cloudflare issues a cookie inside an eval session.
+
+        The eval VALUE is never affected. The token is never logged (T-10-01).
+        """
+        if clearance is None:
+            return None
+        digest = hashlib.sha256(clearance.cf_clearance.encode()).hexdigest()
+        if not isinstance(jar_before, _Unread) and clearance.cf_clearance != jar_before:
+            self._persona_issued[host] = digest
+        if self._persona_issued.get(host) == digest:
+            return clearance
+        _log.info(
+            "eval clearance for host %s withheld: its cookie was not seen being issued "
+            "under the persona UA (it may predate this session's UA override)",
+            host,
+        )
+        return None
 
     def _extract_clearance_after_eval(
         self,
@@ -1635,13 +1712,19 @@ class AndroidSolvePipeline:
                     # ``_host_already_cleared`` would otherwise hand back), then re-run
                     # the challenge under the persona UA. The proxied path re-navigates
                     # after its egress-verify.
-                    cdp_call(
+                    # PR #384 review (round 2): both steps are CHECKED. If the browser
+                    # rejects the clear, a raw-UA cookie from the launch load survives;
+                    # if it rejects the re-navigate, the raw-loaded challenge page stays
+                    # and completes under the persona. Either way the token's issuing UA
+                    # is unproven → no token.
+                    self._reset_step(
                         ws,
                         "Network.clearBrowserCookies",
+                        None,
                         command_id=_RAW_UA_COOKIES_CLEAR_CMD_ID,
                     )
                     if not expected_egress_ip:
-                        cdp_call(
+                        self._reset_step(
                             ws,
                             "Page.navigate",
                             {"url": challenge_url},
@@ -1672,8 +1755,10 @@ class AndroidSolvePipeline:
                         )
                     _log.info("verified proxied WebView egress %s", observed)
                     # The echo read navigated away; return to the challenge under the
-                    # now-verified egress before locating the Turnstile widget.
-                    cdp_call(
+                    # now-verified egress before locating the Turnstile widget. This
+                    # is ALSO the proxied path's persona re-load of the challenge, so
+                    # it is checked like the direct path's (PR #384 review, round 2).
+                    self._reset_step(
                         ws,
                         "Page.navigate",
                         {"url": challenge_url},
@@ -2071,6 +2156,29 @@ class AndroidSolvePipeline:
             return (1.0, 1.0)
         return (screen_w / view_w, screen_h / view_h)
 
+    @staticmethod
+    def _reset_step(
+        ws: WebSocketLike,
+        method: str,
+        params: dict[str, Any] | None,
+        *,
+        command_id: int,
+    ) -> None:
+        """Run one step of the solve's persona reset; a rejection FAILS the solve.
+
+        ``cdp_call`` reads a CDP ``error`` frame as success, so a rejected cookie
+        clear / challenge re-navigate went unnoticed and the solve could return a
+        clearance whose issuing UA it had not established (PR #384 review, round 2).
+        A transport failure propagates unchanged (it already aborted the solve).
+        """
+        try:
+            cdp_call_checked(ws, method, params, command_id=command_id)
+        except CdpCommandError as exc:
+            raise SolveError(
+                f"{method} was rejected by the browser; refusing to mint a clearance "
+                "whose issuing UA is unproven"
+            ) from exc
+
     def _override_user_agent(
         self, ws: WebSocketLike, port: int, *, command_id: int
     ) -> _UaOverride:
@@ -2098,8 +2206,15 @@ class AndroidSolvePipeline:
         except Exception:  # noqa: BLE001 — never fail an op over the UA read
             _log.warning("webview UA read failed; no override sent", exc_info=True)
             return "not_applied"
+        if not raw:
+            # PR #384 review (round 2): ``/json/version`` answered WITHOUT a UA. That
+            # is "unreadable", not "needs no rewrite": no override is sent, so the
+            # page runs under the raw device UA — and ``not_needed`` would let a later
+            # successful read apply the persona rewrite to the returned UA.
+            _log.warning("webview UA absent from /json/version; no override sent")
+            return "not_applied"
         ua = effective_user_agent(raw)
-        if not ua or ua == raw:
+        if ua == raw:
             return "not_needed"
         try:
             cdp_call_checked(

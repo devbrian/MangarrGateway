@@ -20,6 +20,7 @@ page's UA. Drives the REAL ``AndroidSolvePipeline.solve`` — no adb, device or 
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from typing import Any
 
 import pytest
@@ -80,7 +81,12 @@ class FakeWebView:
         mint_after_polls: int = 2,
         launch_self_mints: bool = False,
         override_fails: BaseException | None = None,
+        rejects: Callable[[str, dict[str, Any] | None], bool] | None = None,
     ) -> None:
+        # ``rejects(method, params)``: the browser answers that command with a CDP
+        # ``error`` frame — it does NOT run. The unchecked ``cdp_call`` reads that as
+        # ``{}`` (success); ``cdp_call_checked`` raises (PR #384 review, round 2).
+        self.rejects = rejects or (lambda method, params: False)
         # ``override_fails``: what ``Emulation.setUserAgentOverride`` raises instead of
         # taking effect (PR #384 review) — the override then never governs any load.
         self.override_fails = override_fails
@@ -144,6 +150,19 @@ class FakeWebView:
 
     # -- CDP -------------------------------------------------------------------
 
+    def cdp_call_checked(
+        self,
+        ws: Any,
+        method: str,
+        params: dict[str, Any] | None = None,
+        *,
+        command_id: int,
+    ) -> dict[str, Any]:
+        if self.rejects(method, params):
+            self.methods.append(method)
+            raise CdpCommandError(f"{method} rejected: nope")
+        return self.cdp_call(ws, method, params, command_id=command_id)
+
     def cdp_call(
         self,
         ws: Any,
@@ -153,6 +172,8 @@ class FakeWebView:
         command_id: int,
     ) -> dict[str, Any]:
         self.methods.append(method)
+        if self.rejects(method, params):
+            return {}  # an ``error`` frame, flattened: the command had NO effect
         if method == "Emulation.setUserAgentOverride":
             assert params is not None
             if self.override_fails is not None:
@@ -208,7 +229,7 @@ def _pipeline(
     )
     monkeypatch.setattr(service, "time", FakeClock())
     monkeypatch.setattr(service, "cdp_call", webview.cdp_call)
-    monkeypatch.setattr(service, "cdp_call_checked", webview.cdp_call)
+    monkeypatch.setattr(service, "cdp_call_checked", webview.cdp_call_checked)
     monkeypatch.setattr(service, "extract_clearance", webview.extract_clearance)
     monkeypatch.setattr(service, "locate_checkbox", lambda ws, **k: (50, 100))
     # /json/version reports the device's DEFAULT UA, never the session override.
@@ -397,6 +418,106 @@ def test_override_user_agent_sends_nothing_when_the_device_ua_is_unreadable(
 
     monkeypatch.setattr(service, "webview_user_agent", boom)
 
+    assert (
+        pipeline._override_user_agent(object(), 9222, command_id=12)  # type: ignore[arg-type]
+        == "not_applied"
+    )
+    assert "Emulation.setUserAgentOverride" not in webview.methods
+
+
+# ── PR #384 review, round 2: the reset sequence + an absent device UA ─────────────
+
+
+def _is_challenge_nav(method: str, params: dict[str, Any] | None) -> bool:
+    return method == "Page.navigate" and (params or {}).get("url") == _CHALLENGE_URL
+
+
+def _is_cookie_clear(method: str, params: dict[str, Any] | None) -> bool:
+    return method == "Network.clearBrowserCookies"
+
+
+@pytest.mark.parametrize("proxy", [None, _PROXY], ids=["direct", "proxied"])
+def test_solve_mints_nothing_when_the_browser_rejects_the_cookie_clear(
+    monkeypatch: pytest.MonkeyPatch, proxy: dict[str, str] | None
+) -> None:
+    # The raw-UA launch load left a raw-bound cookie; the clear that should discard it
+    # is REJECTED. Unchecked, the solve re-ran the challenge, found that cookie already
+    # in the jar and returned it with the persona UA. An unproven pair → no token.
+    webview = FakeWebView(
+        auto_pass=True, launch_self_mints=True, rejects=_is_cookie_clear
+    )
+    with pytest.raises(SolveError, match="clearBrowserCookies was rejected"):
+        _pipeline(monkeypatch, webview).solve(_CHALLENGE_URL, _HOST, proxy=proxy)
+    assert webview.jar == _bound(_RAW_UA)  # the hazard was real: it is still there
+
+
+def test_direct_solve_mints_nothing_when_the_browser_rejects_the_renavigate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The persona re-load is REJECTED, so the page is still the raw-UA launch load;
+    # tapping it mints a raw-bound cookie that was returned with the persona UA.
+    webview = FakeWebView(rejects=_is_challenge_nav)
+    with pytest.raises(SolveError, match="Page.navigate was rejected"):
+        _pipeline(monkeypatch, webview).solve(_CHALLENGE_URL, _HOST)
+    assert webview.taps == 0
+    assert webview.challenge_loads == [_RAW_UA]
+
+
+def test_proxied_solve_fails_at_once_when_the_browser_rejects_the_renavigate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Proxied: the page is parked on the egress echo, so nothing could mint — but the
+    # solve now fails at the rejected step instead of tapping blind to its deadline.
+    webview = FakeWebView(rejects=_is_challenge_nav)
+    with pytest.raises(SolveError, match="Page.navigate was rejected"):
+        _pipeline(monkeypatch, webview).solve(_CHALLENGE_URL, _HOST, proxy=_PROXY)
+    assert webview.taps == 0
+
+
+@pytest.mark.parametrize("proxy", [None, _PROXY], ids=["direct", "proxied"])
+@pytest.mark.parametrize("absent", [None, ""], ids=["missing", "empty"])
+def test_solve_returns_the_device_ua_when_the_first_ua_read_comes_back_empty(
+    monkeypatch: pytest.MonkeyPatch, proxy: dict[str, str] | None, absent: str | None
+) -> None:
+    # PR #384 review (round 2): /json/version answered WITHOUT a User-Agent, so no
+    # override was sent and the challenge ran under the raw device UA — but the read
+    # counted as "nothing to rewrite", and the post-mint read (which now succeeds)
+    # had the persona rewrite applied: a raw-bound cookie with the persona UA.
+    webview = FakeWebView()
+    pipeline = _pipeline(monkeypatch, webview)
+    reads = iter([absent])
+    monkeypatch.setattr(
+        service, "webview_user_agent", lambda url, **k: next(reads, webview.device_ua)
+    )
+
+    result = pipeline.solve(_CHALLENGE_URL, _HOST, proxy=proxy)
+
+    assert "Emulation.setUserAgentOverride" not in webview.methods
+    assert result.user_agent == _RAW_UA
+    assert result.cf_clearance == _bound(result.user_agent)
+
+
+def test_solve_reports_no_ua_rather_than_a_guess_when_the_ua_is_never_readable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # No read ever yields a UA: the token is kept (IN-01) with an EMPTY UA — never a
+    # persona the challenge did not run under.
+    webview = FakeWebView()
+    pipeline = _pipeline(monkeypatch, webview)
+    monkeypatch.setattr(service, "webview_user_agent", lambda url, **k: None)
+
+    result = pipeline.solve(_CHALLENGE_URL, _HOST)
+
+    assert result.user_agent == ""
+    assert result.cf_clearance == _bound(_RAW_UA)
+
+
+def test_override_user_agent_reports_an_absent_device_ua_as_not_applied(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    webview = FakeWebView()
+    pipeline = _pipeline(monkeypatch, webview)
+    monkeypatch.setattr(service, "webview_user_agent", lambda url, **k: None)
     assert (
         pipeline._override_user_agent(object(), 9222, command_id=12)  # type: ignore[arg-type]
         == "not_applied"
