@@ -460,6 +460,7 @@ class SolvePipeline(Protocol):
         cancel: Event | None = None,
         *,
         deadline: float | None = None,
+        cors: bool = False,
     ) -> list[dict[str, Any]]: ...
 
     def health(self) -> bool: ...
@@ -969,6 +970,7 @@ class AndroidSolvePipeline:
         cancel: Event | None = None,
         *,
         deadline: float | None = None,
+        cors: bool = False,
     ) -> list[dict[str, Any]]:
         """Load ``urls`` as subresources of ``challenge_url`` and return their bodies.
 
@@ -976,12 +978,19 @@ class AndroidSolvePipeline:
         with a body, else ``{url, status, error}``. One failed URL never fails the
         batch. Re-uses the warm WebView (no recycle) and direct egress (no proxy) —
         the recon-verified path (261003-mangaball-webview-images, Refs #378).
+
+        ``cors`` loads each image in CORS mode (``crossOrigin = "anonymous"``) so the
+        request carries ``Origin: <challenge_url origin>`` — kagane's kstatic.to CDN
+        404s an image request without it (kagane-clearance-rejected). Default
+        ``False`` keeps the plain no-cors ``<img>`` load byte-for-byte.
         """
         if deadline is None:
             deadline = time.monotonic() + self._timeout_s
         self._device.connect()
         _raise_if_cancelled(cancel)
-        return self._drive_fetch_images(challenge_url, host, urls, cancel, deadline)
+        return self._drive_fetch_images(
+            challenge_url, host, urls, cancel, deadline, cors=cors
+        )
 
     def _drive_fetch_images(
         self,
@@ -990,6 +999,8 @@ class AndroidSolvePipeline:
         urls: list[str],
         cancel: Event | None,
         deadline: float,
+        *,
+        cors: bool = False,
     ) -> list[dict[str, Any]]:
         pid = self._ensure_webview_alive(challenge_url, cancel, deadline)
         _raise_if_cancelled(cancel)
@@ -1017,7 +1028,9 @@ class AndroidSolvePipeline:
                     if time.monotonic() >= deadline:
                         raise SolveError("fetch-images deadline expired mid-batch")
                     results.extend(
-                        self._fetch_batch(ws, urls[i : i + _FETCH_BATCH_SIZE])
+                        self._fetch_batch(
+                            ws, urls[i : i + _FETCH_BATCH_SIZE], cors=cors
+                        )
                     )
             finally:
                 ws.close()
@@ -1054,13 +1067,18 @@ class AndroidSolvePipeline:
             time.sleep(self._poll_interval_s)
         raise SolveError("mangaball page did not load before the fetch-images deadline")
 
-    def _fetch_batch(self, ws: WebSocketLike, batch: list[str]) -> list[dict[str, Any]]:
+    def _fetch_batch(
+        self, ws: WebSocketLike, batch: list[str], *, cors: bool = False
+    ) -> list[dict[str, Any]]:
         # 261003-mangaball-webview-images / Refs #378: ``new Image()``, not an opaque
         # no-cors fetch — onload/onerror fire only after the FULL body has loaded, so
         # Network.getResponseBody has the data. Default referrer → the page origin.
+        # kagane-clearance-rejected: ``cors`` adds ``crossOrigin = "anonymous"`` so the
+        # request carries ``Origin`` (a no-cors image request never does).
+        cross_origin = 'i.crossOrigin = "anonymous"; ' if cors else ""
         js = (
             f"Promise.all({json.dumps(batch)}.map(u => new Promise(r => {{ "
-            "const i = new Image(); i.onload = () => r(true); "
+            f"const i = new Image(); {cross_origin}i.onload = () => r(true); "
             "i.onerror = () => r(false); i.src = u; })))"
         )
         _, events = cdp_call_collecting(
@@ -2379,8 +2397,15 @@ class SolverService:
             }
         if len(urls) > _MAX_FETCH_IMAGE_URLS:
             return int(HTTPStatus.UNPROCESSABLE_ENTITY), {"error": "too many urls"}
+        # kagane-clearance-rejected: optional CORS-mode image loads (the request then
+        # carries the parking page's Origin). Absent ⇒ False ⇒ today's no-cors load.
+        cors = payload.get("cors", False)
+        if not isinstance(cors, bool):
+            return int(HTTPStatus.UNPROCESSABLE_ENTITY), {
+                "error": "cors must be a boolean"
+            }
         return self._run_fetch_images(
-            challenge_url, host, urls, disconnected, target=target
+            challenge_url, host, urls, disconnected, target=target, cors=cors
         )
 
     def _resolve_target(self, raw: Any) -> str | tuple[int, dict[str, Any]]:
@@ -2677,6 +2702,7 @@ class SolverService:
         disconnected: Callable[[], bool] | None = None,
         *,
         target: str | None = None,
+        cors: bool = False,
     ) -> tuple[int, dict[str, Any]]:
         """Serialize + timeout-bound one ``/fetch-images`` (mirrors ``_run_eval``)."""
         worker = self._workers[target or self._default_target]
@@ -2685,8 +2711,16 @@ class SolverService:
             _log.info("solver busy; rejecting concurrent /fetch-images for %s", host)
             return int(HTTPStatus.SERVICE_UNAVAILABLE), {"error": "solver busy"}
         try:
+            # Thread ``cors`` ONLY when requested so a plain call (mangaball) reaches
+            # the pipeline — and any test fake — with byte-for-byte unchanged args.
+            fetch_kwargs: dict[str, Any] = {"cors": True} if cors else {}
             future = worker.executor.submit(
-                worker.pipeline.fetch_images, challenge_url, host, urls, cancel
+                worker.pipeline.fetch_images,
+                challenge_url,
+                host,
+                urls,
+                cancel,
+                **fetch_kwargs,
             )
             deadline = time.monotonic() + self._config.solve_timeout_s
             while True:

@@ -88,6 +88,7 @@ class FakePipeline:
         self.max_concurrent = 0
         self.cancelled = False
         self.fetch_calls: list[tuple[str, str, list[str]]] = []
+        self.fetch_cors: list[bool] = []
         self.fetch_results: list[dict[str, object]] = [
             {"url": "https://a.example/1.webp", "status": 200, "body_b64": "QUJD"}
         ]
@@ -195,9 +196,11 @@ class FakePipeline:
         cancel: threading.Event | None = None,
         *,
         deadline: float | None = None,
+        cors: bool = False,
     ) -> list[dict[str, object]]:
         # 261003-es9: records the /fetch-images call; returns scripted results.
         self.fetch_calls.append((challenge_url, host, urls))
+        self.fetch_cors.append(cors)
         if self._error is not None:
             raise self._error
         return self.fetch_results
@@ -2552,6 +2555,25 @@ def test_fetch_images_success_passes_results_through() -> None:
             ["https://a.poke-black-and-white.net/storage/1.webp"],
         )
     ]
+    assert pipeline.fetch_cors == [False]  # absent ⇒ today's no-cors load
+
+
+def test_fetch_images_cors_true_reaches_the_pipeline() -> None:
+    """kagane-clearance-rejected: ``"cors": true`` → a CORS-mode batch load."""
+    pipeline = FakePipeline()
+    svc = _service(pipeline, allowed_hosts=_MB_HOSTS)
+    status, _ = svc.fetch_images(api_key=_MB_KEY, body=_fetch_body(cors=True))
+    assert status == 200
+    assert pipeline.fetch_cors == [True]
+
+
+@pytest.mark.parametrize("cors", ["true", 1, None, []])
+def test_fetch_images_rejects_non_boolean_cors(cors: object) -> None:
+    pipeline = FakePipeline()
+    svc = _service(pipeline, allowed_hosts=_MB_HOSTS)
+    status, payload = svc.fetch_images(api_key=_MB_KEY, body=_fetch_body(cors=cors))
+    assert (status, payload) == (422, {"error": "cors must be a boolean"})
+    assert pipeline.fetch_calls == []
 
 
 def test_fetch_images_pipeline_error_is_504() -> None:

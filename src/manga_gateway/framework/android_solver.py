@@ -1563,6 +1563,7 @@ class AndroidSolver:
         urls: list[str],
         *,
         timeout: float | None = None,  # noqa: ASYNC109 — per-call op-budget override
+        cors: bool = False,
     ) -> list[bytes | None]:
         """POST the sidecar ``/fetch-images`` → image bytes aligned to ``urls``.
 
@@ -1570,6 +1571,11 @@ class AndroidSolver:
         (261003-mangaball-webview-images, Refs #378); a failed URL is ``None``.
         ``source_key`` is attribution only. ``base_url is None`` raises
         ``RuntimeError`` (D-33) like ``_post_eval``.
+
+        ``cors`` (kagane-clearance-rejected) loads each image in CORS mode so the
+        request carries ``Origin: <page_url origin>`` — for a CDN that 404s an
+        Origin-less request. Sent on the wire ONLY when set, so every existing
+        caller's request body is byte-identical.
 
         ponytail: the lane is held for the whole chapter (~20-60s), so concurrent
         same-lane ``/solve``s queue on ``_device_op`` (90s acquire) or the sidecar's
@@ -1588,6 +1594,8 @@ class AndroidSolver:
         body: dict[str, object] = {"challenge_url": page_url, "urls": urls}
         if self._adb_target is not None:
             body["target"] = self._adb_target
+        if cors:
+            body["cors"] = True
         async with self._device_op():
             resp = await self._post_sidecar(
                 f"{self._base_url}/fetch-images",

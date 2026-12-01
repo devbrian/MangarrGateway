@@ -183,6 +183,34 @@ def test_already_on_page_batches_and_maps_results_in_order(
     assert device.removed_forwards == [9222]
 
 
+@pytest.mark.parametrize("cors", [False, True])
+def test_cors_flag_sets_cross_origin_on_every_batch_image(
+    monkeypatch: pytest.MonkeyPatch, cors: bool
+) -> None:
+    """kagane-clearance-rejected: ``cors=True`` loads each ``Image`` in CORS mode.
+
+    ``crossOrigin = "anonymous"`` makes the subresource request carry the parking
+    page's ``Origin`` (kstatic.to 404s without it); the default stays a no-cors load.
+    """
+    urls = [_url(i) for i in range(6)]
+    ws = ScriptedWs(
+        statuses=dict.fromkeys(urls, 200),
+        bodies={u: b"x" for u in urls},
+        ready=[True],
+    )
+    results = _pipeline(monkeypatch, FakeDevice(), ws).fetch_images(
+        _PAGE, "mangaball.com", urls, cors=cors
+    )
+    batches = [
+        p["expression"]
+        for m, p in ws.sent
+        if m == "Runtime.evaluate" and "Promise.all" in str(p)
+    ]
+    assert len(batches) == 2  # 4 + 2
+    assert all(('i.crossOrigin = "anonymous"' in js) is cors for js in batches)
+    assert [r["status"] for r in results] == [200] * 6
+
+
 def test_navigates_once_then_polls_ready(monkeypatch: pytest.MonkeyPatch) -> None:
     url = _url(1)
     ws = ScriptedWs(statuses={url: 200}, bodies={url: b"x"}, ready=[False, False, True])

@@ -633,6 +633,7 @@ class _FakeImageBackend:
 
     def __init__(self) -> None:
         self.calls: list[tuple[str, str, list[str]]] = []
+        self.cors_seen: list[bool] = []
 
     async def fetch_images_in_webview(
         self,
@@ -641,8 +642,10 @@ class _FakeImageBackend:
         urls: list[str],
         *,
         timeout: float | None = None,  # noqa: ASYNC109 — mirrors the backend kwarg
+        cors: bool = False,
     ) -> list[bytes | None]:
         self.calls.append((source_key, page_url, urls))
+        self.cors_seen.append(cors)
         return [b"img"] * len(urls)
 
 
@@ -674,6 +677,18 @@ async def test_fetch_images_routes_to_source_lane_not_eval_backend() -> None:
     ]
     assert page_holder.calls == []  # comix's warm WebView is never navigated away
     assert patchright.calls == []
+    assert mangaball_lane.cors_seen == [False]
+
+
+@pytest.mark.asyncio
+async def test_fetch_images_passes_cors_through_to_the_source_lane() -> None:
+    """kagane-clearance-rejected: the router forwards ``cors`` untouched."""
+    router, _, mangaball_lane, page_holder = _image_router()
+    await router.fetch_images_in_webview(
+        "mangaball", "https://x/cdn-cgi/trace", ["https://x/1.jxl"], cors=True
+    )
+    assert mangaball_lane.cors_seen == [True]
+    assert page_holder.calls == []
 
 
 @pytest.mark.asyncio

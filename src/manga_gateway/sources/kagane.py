@@ -3,9 +3,10 @@
 Kagane (``https://kagane.moe`` — moved 2026-11-01, 261101-plw) is a Next.js SPA whose
 backend is a **Komga-fork JSON-REST API** SAME-ORIGIN at ``https://kagane.moe/api/v2/...``,
 with page images served from a SEPARATE host (``https://kstatic.to``, the
-response-provided ``cache_url``). It adds **zero networking glue** — every outbound call
-is ``ctx.post_json_body`` / ``ctx.get_json`` / ``ctx.get_bytes_plain_with_headers``
-(SRC-01/SRC-02); all anti-bot/rate-limit/retry/clearance live in the framework.
+response-provided ``cache_url``). It adds **zero networking glue** — every API call
+is ``ctx.post_json_body`` / ``ctx.get_json`` (SRC-01/SRC-02) and page images ride the
+solver router's ``fetch_images_in_webview`` (kagane-clearance-rejected); all
+anti-bot/rate-limit/retry/clearance live in the framework.
 
 Two-axis classification (recon 2026-06-09, see the quick-task RECON write-up):
 
@@ -45,6 +46,9 @@ ENDPOINT SHAPES (live-recon-pinned 2026-06-09, re-pinned 2026-11-01 for 261101-p
   plaintext JPEG (pages are ``ext=jxl``; the plain ``page/`` namespace transcodes
   them — a ``.jpg`` suffix 404s on most books — and the packager names the CBZ
   entry from the JPEG magic bytes, not the URL suffix; ``decrypt_scheme = None``).
+  Since ~2026-11-24 the CDN CF-blocks httpx from the deploy egress but serves the
+  WebView, so pages load as CORS-mode WebView subresources from a kagane.moe-origin
+  page (kagane-clearance-rejected).
 
 guid (D-08): ``kagane:{series_id}:ch-{chapter_no}:{book_id}``. The
 ``ResolutionRecord.chapter_id`` is the bare ``book_id`` — ``fetch_manifest`` keys the
@@ -74,6 +78,9 @@ from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
+
+import httpx
+from cachetools import TTLCache
 
 from ..framework.base import Source
 from ..framework.enum_cache import Enumeration
@@ -110,13 +117,29 @@ _CHAPTERS_FANOUT_CONCURRENCY = 6
 _RECENT_PAGE_SIZE = 50
 # 261101-plw: the ``/books`` feed server-caps ``limit`` at 500 per page.
 _BOOKS_PAGE_LIMIT = 500
-# 261101-plw: the kstatic.to CDN returns 404 ``{"error": -7}`` without the Origin
-# (Origin alone suffices; Referer kept for parity with the reader). Mirrors the
-# mangaball/comix ``_IMAGE_FETCH_HEADERS``.
-_IMAGE_FETCH_HEADERS = {
-    "Origin": "https://kagane.moe",
-    "Referer": "https://kagane.moe/",
-}
+
+# kagane-clearance-rejected: page images are fetched as WebView subresources on
+# kagane's own android lane (mangaball's 261003-mangaball-webview-images mechanism),
+# NOT over httpx. Since ~2026-11-24 the kstatic.to CDN answers every httpx request
+# from the deploy egress with a Cloudflare "Attention Required!" block page (403),
+# while the WebView on the SAME IP is served plaintext JPEG — a client-fingerprint
+# gate, not an IP one. The CDN also 404s ``{"error": -7}`` without
+# ``Origin: https://kagane.moe`` (261101-plw), so the images load in CORS mode
+# (``cors=True``) from a kagane.moe-origin parking page.
+# ``/cdn-cgi/trace`` is Cloudflare's own tiny text endpoint on the kagane.moe zone:
+# never challenged, and (unlike the Next.js pages) it does not replace the WebView
+# target and drop the CDP socket.
+_WEBVIEW_PAGE_URL = "https://kagane.moe/cdn-cgi/trace"
+# Pages per ``/fetch-images`` call. A page is ~1.2-1.7 MB of JPEG, so a call's
+# base64 JSON reply stays ~20 MB; each call re-loads the parking page (~1 s).
+_WEBVIEW_FETCH_CHUNK = 10
+# Page bytes prefetched by ``fetch_manifest``, popped by ``fetch_image``. Bounded by
+# BYTES (``getsizeof=len``), not entry count: ~2 concurrent chapters fit; an evicted
+# page falls back to a single-URL WebView refetch.
+_WEBVIEW_STASH_BYTES = 256 * 1024 * 1024
+_webview_image_stash: TTLCache[str, bytes] = TTLCache(
+    maxsize=_WEBVIEW_STASH_BYTES, ttl=900, getsizeof=len
+)
 
 # SSRF allowlist for the EXTRACTED page-image URLs (T-v7n-02, CLAUDE.md). The CDN host
 # is the response-provided ``cache_url`` (``kstatic.to``, live); the path namespace is
@@ -424,6 +447,8 @@ class KaganeSource(Source):
         reconstructed host) + the page path + the ``access_token`` query. Every URL is
         SSRF-allowlisted (T-v7n-02). The extracted count is guarded against the
         chapter's declared ``page_count`` when known (``ctx.expected_pages``).
+        (4) Prefetch the pages through the WebView into the stash ``fetch_image``
+        reads (kagane-clearance-rejected).
         """
         book_id = chapter_id
         if not book_id:
@@ -497,18 +522,62 @@ class KaganeSource(Source):
                 f"manifest integrity: extracted {len(urls)} pages, "
                 f"chapter declares {ctx.expected_pages}",
             )
+        # 4. kagane-clearance-rejected: prefetch every page through the WebView in
+        # chunks and stash the bytes for ``fetch_image`` (a ``None`` = that page
+        # failed; it is retried singly there).
+        for i in range(0, len(urls), _WEBVIEW_FETCH_CHUNK):
+            chunk = urls[i : i + _WEBVIEW_FETCH_CHUNK]
+            for url, data in zip(
+                chunk, await self._webview_fetch(ctx, chunk), strict=True
+            ):
+                if data is not None:
+                    _webview_image_stash[url] = data
         return urls
 
-    async def fetch_image(self, url: str, ctx: SourceContext) -> bytes:
-        """Fetch one page image's raw bytes (PKG-02).
+    async def _webview_fetch(
+        self, ctx: SourceContext, urls: list[str]
+    ) -> list[bytes | None]:
+        """CORS-mode WebView subresource fetch of ``urls`` (kagane-clearance-rejected).
 
-        The ``?token=`` query plus ``Origin: https://kagane.moe`` gate the CDN
-        (261101-plw — 404 without the Origin); it serves plaintext JPEG (no decrypt).
-        Bounded by the per-job semaphore, not the API limiter.
+        Rides the solver router to kagane's own android lane (mangaball's
+        ``_webview_fetch`` shape, Refs #378); a sidecar/transport failure surfaces as
+        ``source_unavailable``. Error text never carries a URL (the query holds the
+        per-book CDN token).
         """
-        data, _headers = await ctx.get_bytes_plain_with_headers(
-            url, extra_headers=_IMAGE_FETCH_HEADERS
-        )
+        solver = getattr(ctx, "_solver", None)
+        if solver is None or not hasattr(solver, "fetch_images_in_webview"):
+            raise SourceError(
+                "source_unavailable", "kagane page images need the android solver"
+            )
+        try:
+            return list(
+                await solver.fetch_images_in_webview(
+                    self.key, _WEBVIEW_PAGE_URL, urls, cors=True
+                )
+            )
+        except (httpx.HTTPError, RuntimeError) as exc:
+            raise SourceError(
+                "source_unavailable",
+                f"webview image fetch failed: {type(exc).__name__}",
+            ) from exc
+
+    async def fetch_image(self, url: str, ctx: SourceContext) -> bytes:
+        """Return one page image's raw bytes (PKG-02).
+
+        kagane-clearance-rejected: served from the ``fetch_manifest`` WebView stash; a
+        miss (failed page, eviction, restart, or the engine's Pillow-invalid refetch)
+        re-fetches that one URL through the WebView. The CDN serves plaintext JPEG for
+        the ``.jxl`` page path (no decrypt). Bounded by the per-job semaphore, not the
+        API limiter.
+        """
+        data = _webview_image_stash.pop(url, None)
+        if data is None:
+            data = (await self._webview_fetch(ctx, [url]))[0]
+        if data is None:
+            raise SourceError(
+                "source_unavailable",
+                f"webview image fetch failed for {urlparse(url).hostname}",
+            )
         return data
 
     # ─────────────────────────── Release normalization ───────────────────────────

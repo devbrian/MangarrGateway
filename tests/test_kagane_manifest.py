@@ -13,26 +13,68 @@
    transcodes to JPEG on the wire; the packager names the entry from the bytes —
    261101-plw).
 
-``fetch_image`` must send ``Origin: https://kagane.moe`` — the CDN 404s without it
-(261101-plw).
+4. kagane-clearance-rejected: the pages are prefetched as CORS-mode WebView
+   subresources (the kstatic.to CDN CF-blocks httpx from the deploy egress and 404s
+   without ``Origin: https://kagane.moe``) and ``fetch_image`` serves them from the
+   stash — never over httpx.
 
 No network: a fake ``SourceContext`` returns canned integrity + book-token bodies via
-``post_json_body`` and records params/headers for assertions.
+``post_json_body`` and records params/headers; a fake solver stands in for the router's
+``fetch_images_in_webview``.
 """
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from typing import Any
 
 import httpx
 import pytest
 
 from manga_gateway.framework.errors import SourceError
+from manga_gateway.sources import kagane
 from manga_gateway.sources.kagane import KaganeSource
 
 _INTEGRITY = "https://kagane.moe/api/integrity"
 _BOOKS = "https://kagane.moe/api/v2/books"
 _CACHE = "https://kstatic.to"
+_WEBVIEW_PAGE = "https://kagane.moe/cdn-cgi/trace"
+
+
+@pytest.fixture(autouse=True)
+def _clear_webview_stash() -> Iterator[None]:
+    kagane._webview_image_stash.clear()
+    yield
+    kagane._webview_image_stash.clear()
+
+
+class _FakeWebviewSolver:
+    """Records ``fetch_images_in_webview`` calls; scripted bytes or exception."""
+
+    def __init__(
+        self,
+        data: dict[str, bytes | None] | None = None,
+        error: Exception | None = None,
+    ) -> None:
+        self.data = data
+        self.error = error
+        self.calls: list[tuple[str, str, list[str], bool]] = []
+
+    async def fetch_images_in_webview(
+        self,
+        source_key: str,
+        page_url: str,
+        urls: list[str],
+        *,
+        timeout: float | None = None,  # noqa: ASYNC109 — mirrors the router kwarg
+        cors: bool = False,
+    ) -> list[bytes | None]:
+        self.calls.append((source_key, page_url, list(urls), cors))
+        if self.error is not None:
+            raise self.error
+        if self.data is None:
+            return [f"img:{u.rsplit('/', 1)[-1]}".encode() for u in urls]
+        return [self.data.get(u) for u in urls]
 
 
 class _FakeCtxForManifest:
@@ -44,7 +86,11 @@ class _FakeCtxForManifest:
         pages: list[dict[str, Any]] | None = None,
         expected_pages: int | None = None,
         book_overrides: dict[str, Any] | None = None,
+        solver: object | None = None,
+        no_solver: bool = False,
     ) -> None:
+        if not no_solver:
+            self._solver = solver if solver is not None else _FakeWebviewSolver()
         self._cache_url = cache_url
         self._access_token = access_token
         self._pages = (
@@ -107,8 +153,8 @@ async def test_fetch_manifest_three_calls_ordered_urls() -> None:
         f"{_CACHE}/api/v2/books/page/bookX/p1.jxl?token=drmtok",
         f"{_CACHE}/api/v2/books/page/bookX/p2.jxl?token=drmtok",
     ]
-    # Exactly two outbound calls — page URLs are constructed, not fetched —
-    # so a future unintended extra HTTP call in the happy path fails this test.
+    # Exactly two ctx HTTP calls — the page bytes ride the WebView solver, never
+    # httpx — so a future unintended extra HTTP call in the happy path fails this test.
     assert len(ctx.calls) == 2
     # integrity first, then the book-token POST.
     assert ctx.calls[0][0] == _INTEGRITY
@@ -190,24 +236,99 @@ async def test_fetch_manifest_ext_preserved() -> None:
     assert urls == [f"{_CACHE}/api/v2/books/page/bookX/p1.png?token=drmtok"]
 
 
-@pytest.mark.asyncio
-async def test_fetch_image_sends_origin_header() -> None:
-    """261101-plw: the kstatic.to CDN 404s without ``Origin: https://kagane.moe``."""
-    ctx = _FakeCtxForManifest()
-    url = f"{_CACHE}/api/v2/books/page/bookX/p1.jpg?token=drmtok"
-    data = await KaganeSource().fetch_image(url, ctx)  # type: ignore[arg-type]
-    assert data == b"jpegbytes"
-    assert ctx.calls == [
-        (
-            url,
-            {
-                "extra_headers": {
-                    "Origin": "https://kagane.moe",
-                    "Referer": "https://kagane.moe/",
-                }
-            },
-        )
+def _pages(n: int) -> list[dict[str, Any]]:
+    return [
+        {"page_id": f"p{i:02d}", "ext": "jxl", "page_no": i} for i in range(1, n + 1)
     ]
+
+
+@pytest.mark.asyncio
+async def test_fetch_manifest_prefetches_pages_via_cors_webview_in_chunks() -> None:
+    """kagane-clearance-rejected: every page loads through kagane's WebView lane.
+
+    CORS mode (the CDN 404s without ``Origin: https://kagane.moe``) from the
+    kagane.moe-origin parking page, in chunks of ``_WEBVIEW_FETCH_CHUNK``, in page
+    order — and never through httpx (the CDN CF-blocks it from the deploy egress).
+    """
+    solver = _FakeWebviewSolver()
+    ctx = _FakeCtxForManifest(pages=_pages(23), solver=solver)
+    urls = await KaganeSource().fetch_manifest("bookX", ctx)  # type: ignore[arg-type]
+    assert len(urls) == 23
+    assert [c[2] for c in solver.calls] == [urls[0:10], urls[10:20], urls[20:23]]
+    assert {(c[0], c[1], c[3]) for c in solver.calls} == {
+        ("kagane", _WEBVIEW_PAGE, True)
+    }
+    assert all(not u.startswith(_CACHE) for u, _ in ctx.calls)  # no httpx image GET
+    assert set(kagane._webview_image_stash) == set(urls)
+
+
+@pytest.mark.asyncio
+async def test_fetch_image_serves_the_stash_then_refetches_singly() -> None:
+    solver = _FakeWebviewSolver()
+    ctx = _FakeCtxForManifest(solver=solver)
+    src = KaganeSource()
+    urls = await src.fetch_manifest("bookX", ctx)  # type: ignore[arg-type]
+    assert len(solver.calls) == 1
+
+    assert await src.fetch_image(urls[0], ctx) == b"img:p1.jxl?token=drmtok"  # type: ignore[arg-type]
+    assert len(solver.calls) == 1  # stash hit — no WebView call
+    # Already popped (e.g. the engine's Pillow-invalid refetch) → one single-URL
+    # CORS-mode WebView fetch.
+    assert await src.fetch_image(urls[0], ctx) == b"img:p1.jxl?token=drmtok"  # type: ignore[arg-type]
+    assert solver.calls[-1] == ("kagane", _WEBVIEW_PAGE, [urls[0]], True)
+    assert all(not u.startswith(_CACHE) for u, _ in ctx.calls)
+
+
+@pytest.mark.asyncio
+async def test_failed_page_is_not_stashed_and_raises_without_the_token() -> None:
+    url_p1 = f"{_CACHE}/api/v2/books/page/bookX/p1.jxl?token=drmtok"
+    url_p2 = f"{_CACHE}/api/v2/books/page/bookX/p2.jxl?token=drmtok"
+    solver = _FakeWebviewSolver({url_p1: b"P1", url_p2: None})
+    ctx = _FakeCtxForManifest(solver=solver)
+    src = KaganeSource()
+    assert await src.fetch_manifest("bookX", ctx) == [url_p1, url_p2]  # type: ignore[arg-type]
+    assert url_p2 not in kagane._webview_image_stash
+    with pytest.raises(SourceError) as excinfo:
+        await src.fetch_image(url_p2, ctx)  # type: ignore[arg-type]
+    assert excinfo.value.code == "source_unavailable"
+    assert "kstatic.to" in str(excinfo.value)
+    assert "drmtok" not in str(excinfo.value)  # the per-book CDN token never leaks
+    assert solver.calls[-1] == ("kagane", _WEBVIEW_PAGE, [url_p2], True)
+
+
+@pytest.mark.parametrize(
+    "solver_kwargs",
+    [
+        {"no_solver": True},
+        {"solver": _FakeWebviewSolver(error=RuntimeError("not on the android engine"))},
+        {
+            "solver": _FakeWebviewSolver(
+                error=httpx.HTTPStatusError(
+                    "504",
+                    request=httpx.Request("POST", "http://s/fetch-images"),
+                    response=httpx.Response(504),
+                )
+            )
+        },
+    ],
+    ids=["no-solver", "runtime-error", "sidecar-504"],
+)
+@pytest.mark.asyncio
+async def test_webview_unavailable_is_source_unavailable(
+    solver_kwargs: dict[str, Any],
+) -> None:
+    ctx = _FakeCtxForManifest(**solver_kwargs)
+    with pytest.raises(SourceError) as excinfo:
+        await KaganeSource().fetch_manifest("bookX", ctx)  # type: ignore[arg-type]
+    assert excinfo.value.code == "source_unavailable"
+    assert "drmtok" not in str(excinfo.value)
+
+
+def test_webview_stash_is_bounded_by_bytes() -> None:
+    """~1.5 MB pages: the stash caps total bytes, not entry count."""
+    stash = kagane._webview_image_stash
+    assert stash.maxsize == kagane._WEBVIEW_STASH_BYTES
+    assert stash.getsizeof(b"x" * 1234) == 1234
 
 
 @pytest.mark.asyncio
