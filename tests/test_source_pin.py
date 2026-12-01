@@ -407,6 +407,46 @@ def test_rotate_does_not_adopt_a_pin_this_request_already_failed_on() -> None:
     assert pins.current("mangadot") is p3
 
 
+def test_default_mark_failed_does_not_shorten_a_longer_cooldown() -> None:
+    """PR #390 review (261201-39j): a placeholder cooldown (3600 s) on a proxy survives
+    a later default (300 s) ``mark_failed`` from a fetch still in flight on it. Before
+    the fix the second call overwrote the deadline and the proxy was back at 301 s."""
+    now = [0.0]
+    pool = _pool(1, clock=lambda: now[0])
+    proxy = pool.acquire()
+    assert proxy is not None
+    pool.mark_failed(proxy, cooldown_seconds=3600.0)
+    pool.mark_failed(proxy)  # default 300 s
+    now[0] = 301.0
+    assert pool.acquire() is None
+    now[0] = 3601.0
+    assert pool.acquire() is proxy
+
+
+def test_rotate_adopting_sibling_pin_still_applies_the_longer_cooldown() -> None:
+    """PR #390 review (261201-39j): a sibling rotated P1→P2 with the default cooldown;
+    a placeholder page from P1 then asks for 3600 s. Oracle: P2 is adopted and NOT
+    cooled, and P1 stays out past the default 300 s. Before the fix P1 was back at
+    301 s."""
+    now = [0.0]
+    pool = _pool(2, clock=lambda: now[0])
+    pins = SourcePinnedProxies(pool)
+    p1 = pins.get_or_acquire("mangadot")
+    assert p1 is not None
+    p2 = pins.rotate("mangadot", failed=p1, exclude={p1.selection_key})
+    assert p2 is not None
+    adopted = pins.rotate(
+        "mangadot", failed=p1, exclude={p1.selection_key}, cooldown_seconds=3600.0
+    )
+    assert adopted is p2
+    assert pins.current("mangadot") is p2
+    assert set(pool._cooldowns) == {p1.selection_key}  # the current pin is not cooled
+    now[0] = 301.0
+    assert pool.acquire(exclude={p2.selection_key}) is None  # P1 still out
+    now[0] = 3601.0
+    assert pool.acquire(exclude={p2.selection_key}) is p1
+
+
 _SIDECAR = "http://android-solver.invalid:8191"
 _MOBILE_UA = "Mozilla/5.0 (Linux; Android 11; Pixel 4) Chrome/120 Mobile"
 

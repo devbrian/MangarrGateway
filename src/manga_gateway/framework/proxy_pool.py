@@ -243,12 +243,21 @@ class ProxyPool:
         """Cool ``proxy`` down for ``cooldown_seconds`` from now (identity-only log).
 
         ``cooldown_seconds=None`` uses the pool default; a caller may pass a longer one
-        (a placeholder-serving proxy, 261201-39j).
+        (a placeholder-serving proxy, 261201-39j). A cooldown is only ever EXTENDED
+        (PR #390 review): a later, shorter mark (an in-flight fetch failing with the
+        default) never shortens a longer deadline already set, and a mark that would
+        add under a second (a concurrent herd re-marking the same proxy) is a no-op.
         """
         seconds = (
             self._cooldown_seconds if cooldown_seconds is None else cooldown_seconds
         )
-        self._cooldowns[proxy.selection_key] = self._clock() + seconds
+        key = proxy.selection_key
+        deadline = self._clock() + seconds
+        # ponytail: 1 s duplicate window — store the mark time if sub-second cooldown
+        # accounting ever matters.
+        if key in self._cooldowns and deadline - self._cooldowns[key] < 1.0:
+            return
+        self._cooldowns[key] = deadline
         _log.info(
             "image proxy %s cooled down for %.0fs after a failed fetch",
             proxy.identity,  # host:port only — NEVER creds (T-4im-01)

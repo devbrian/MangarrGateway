@@ -112,7 +112,10 @@ class SourcePinnedProxies:
         healthy proxies and discarding the clearance minted on the new pin.
         ``failed=None`` keeps the legacy unconditional rotation. ``cooldown_seconds``
         overrides the pool's default cooldown for the old pin (placeholder-serving
-        proxies sit out longer, 261201-39j); ``None`` keeps the default.
+        proxies sit out longer, 261201-39j); ``None`` keeps the default. When the pin
+        has already moved off ``failed`` the override is still applied to ``failed``
+        (PR #390 review) — never to the current pin, which is only cooled below when it
+        IS the one being rotated off.
         """
         if self._pool is None:
             return None
@@ -120,6 +123,15 @@ class SourcePinnedProxies:
         # the gateway is one event loop (R1); a multi-loop deployment (forbidden by R1)
         # would need a lock here.
         current = self._pins.get(source_key)
+        if (
+            failed is not None
+            and cooldown_seconds is not None
+            and (current is None or current.selection_key != failed.selection_key)
+        ):
+            # PR #390 review (261201-39j): a sibling already rotated off ``failed`` with
+            # the default cooldown — extend it to the requested one (``mark_failed``
+            # keeps the later deadline). ``failed`` is not the current pin here.
+            self._pool.mark_failed(failed, cooldown_seconds=cooldown_seconds)
         if (
             failed is not None
             and current is not None
