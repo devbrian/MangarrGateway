@@ -202,6 +202,11 @@ def _is_retryable(exc: BaseException) -> bool:
     return False
 
 
+# 261201-ej5: the internal rate-limit bucket selector. ``"image"`` is reachable only
+# through ``get_bytes_plain_with_headers(bucket=...)``, never via ``**params``.
+_Bucket = Literal["default", "download", "image"]
+
+
 def _pop_bucket(params: dict[str, Any]) -> Literal["default", "download"]:
     """Pop the optional ``bucket`` selector out of a ``**params`` query dict.
 
@@ -226,6 +231,7 @@ class SourceContext:
         source_key: str,
         rate_limit_per_minute: int,
         download_rate_limit_per_minute: int | None = None,
+        image_rate_limit_per_second: int | None = None,
         session: SessionManager,
         ratelimiter: RateLimiter,
         handle_store: HandleStore,
@@ -284,6 +290,20 @@ class SourceContext:
                 f"{source_key}:download", download_rate_limit_per_minute
             )
             if download_rate_limit_per_minute is not None
+            else None
+        )
+        # 261201-ej5 optional THIRD bucket: a short-window (1 s period) image limiter,
+        # provisioned ONLY when the source opts in via ``image_rate_limit_per_second``.
+        # The ``:image`` key suffix keeps it distinct from the search and download
+        # limiters, and ``RateLimiter`` memoizes it app-wide, so every concurrent job of
+        # the source shares ONE limiter (the upstream throttle is per egress IP).
+        # ``_send`` selects it for a ``bucket="image"`` call; when it is None that call
+        # stays UNGATED (never falls back onto ``self._limiter``).
+        self._image_limiter: AsyncLimiter | None = (
+            ratelimiter.for_source(
+                f"{source_key}:image", image_rate_limit_per_second, time_period=1
+            )
+            if image_rate_limit_per_second is not None
             else None
         )
         self._handle_store = handle_store
@@ -944,6 +964,7 @@ class SourceContext:
         *,
         extra_headers: dict[str, str] | None = None,
         limited: bool = False,
+        bucket: Literal["default", "image"] = "default",
     ) -> tuple[bytes, httpx.Headers]:
         """Source-agnostic header-surfacing twin of :meth:`get_bytes_plain`.
 
@@ -971,6 +992,11 @@ class SourceContext:
         ``"get_bytes_limited"`` so image metrics do not absorb it — for API endpoints
         whose response body is an encrypted envelope the SOURCE decodes using a
         response header (MangaFire ``/api/v2``: ``x-enc: 1`` + ``x-build``).
+
+        ``bucket="image"`` (261201-ej5) gates the call on the source's short-window
+        image limiter (``image_rate_limit_per_second``) on its own — no ``limited=True``
+        — so the op label stays ``"get_bytes_plain"`` and the API limiter is never
+        touched. A source that declares no image rate is ungated, as before.
         """
         op = "get_bytes_limited" if limited else "get_bytes_plain"
 
@@ -982,6 +1008,7 @@ class SourceContext:
                     limited=limited,
                     op=op,
                     extra_headers=extra_headers,
+                    bucket=bucket,
                 )
             except SourceError:
                 self._feed_failure()
@@ -990,6 +1017,28 @@ class SourceContext:
             return resp.content, resp.headers
 
         return await self._retrying()(_attempt)
+
+    async def acquire_image_slots(self, n: int) -> None:
+        """Take ``n`` tokens from the source's image limiter (261201-ej5).
+
+        For image fetches that do NOT ride ``_send`` (e.g. a batch fetched inside the
+        solver WebView) but hit the same per-IP upstream throttle: the source debits
+        one token per URL before sending. A no-op when the source declared no
+        ``image_rate_limit_per_second``. The wait is recorded as ``acquire:image``.
+
+        Tokens are taken ONE at a time: ``AsyncLimiter.acquire(amount)`` raises when
+        ``amount > max_rate``, and its waiter heap is ordered by amount, so a
+        multi-token waiter would starve behind concurrent single-image acquires.
+        """
+        limiter = self._image_limiter
+        if limiter is None or n <= 0:
+            return
+        wait_start = time.perf_counter()
+        for _ in range(n):
+            await limiter.acquire()
+        self._emit_limiter_wait(
+            (time.perf_counter() - wait_start) * 1000.0, "acquire:image"
+        )
 
     async def fetch_image_via_pool(
         self, fetch: Callable[[], Awaitable[bytes]]
@@ -1075,7 +1124,7 @@ class SourceContext:
         json_body: dict[str, Any] | None = None,
         extra_headers: dict[str, str] | None = None,
         op: str = "request",
-        bucket: Literal["default", "download"] = "default",
+        bucket: _Bucket = "default",
     ) -> httpx.Response:
         """Single request → validated ``httpx.Response`` (clearance + 403 reconcile).
 
@@ -1263,7 +1312,7 @@ class SourceContext:
         json_body: dict[str, Any] | None = None,
         extra_headers: dict[str, str] | None = None,
         op: str = "request",
-        bucket: Literal["default", "download"] = "default",
+        bucket: _Bucket = "default",
         pinned: bool = False,
     ) -> httpx.Response:
         """The send + CF/CSRF reconcile + permanent-4xx STOP body of a single request.
@@ -1418,7 +1467,7 @@ class SourceContext:
         json_body: dict[str, Any] | None,
         extra_headers: dict[str, str] | None,
         op: str,
-        bucket: Literal["default", "download"],
+        bucket: _Bucket,
         status: int,
         pinned: bool = False,
     ) -> httpx.Response:
@@ -1544,7 +1593,7 @@ class SourceContext:
         json_body: dict[str, Any] | None = None,
         extra_headers: dict[str, str] | None = None,
         op: str = "request",
-        bucket: Literal["default", "download"] = "default",
+        bucket: _Bucket = "default",
     ) -> bytes:
         """Single request → optionally-decrypted body (delegates to
         :meth:`_request_response`).
@@ -1584,10 +1633,15 @@ class SourceContext:
         json_body: dict[str, Any] | None = None,
         extra_headers: dict[str, str] | None = None,
         op: str = "request",
-        bucket: Literal["default", "download"] = "default",
+        bucket: _Bucket = "default",
         pinned: bool = False,
     ) -> httpx.Response:
-        """Inject credentials (D-02/D-40) and issue ONE request (gated iff ``limited``).
+        """Inject credentials (D-02/D-40) and issue ONE request (rate-gated, see below).
+
+        Gating: a ``bucket="image"`` call gates on the source's image limiter (ungated
+        when the source declares none, 261201-ej5) regardless of ``limited``; any other
+        call is gated iff ``limited`` — on the download limiter for
+        ``bucket="download"`` when provisioned, else the primary limiter.
 
         ``method`` defaults to ``"GET"`` (the unchanged search/image path). For
         ``method="POST"`` the ``data=dict`` form body is attached and httpx
@@ -1638,22 +1692,33 @@ class SourceContext:
         # retries each re-enter ``_send`` and emit their own http event, so per-attempt
         # counts come for free.
         attempt = 2 if force_cf else 1
-        if limited:
-            # 260625-rom / SRC-03: pick the bucket. A ``bucket="download"`` call uses
-            # the separate download limiter ONLY when the source opted in (provisioned
-            # it); otherwise it FALLS BACK to the primary limiter — so a download-tagged
-            # call on a non-opted source is byte-for-byte unchanged. Every ``default``
-            # call, and every call on a single-bucket source, gates the primary
-            # ``self._limiter``.
-            selected = (
-                self._download_limiter
-                if (bucket == "download" and self._download_limiter is not None)
-                else self._limiter
-            )
+        # 261201-ej5: the image bucket is checked FIRST and never falls back — an
+        # undeclared source's ``bucket="image"`` call stays ungated (today's
+        # behaviour), so image traffic can never drain the search/API bucket.
+        # 260625-rom / SRC-03: otherwise a ``bucket="download"`` call uses the separate
+        # download limiter ONLY when the source opted in (provisioned it); else it
+        # FALLS BACK to the primary limiter — so a download-tagged call on a non-opted
+        # source is byte-for-byte unchanged. Every ``default`` call, and every call on
+        # a single-bucket source, gates the primary ``self._limiter``.
+        selected: AsyncLimiter | None
+        if bucket == "image":
+            selected = self._image_limiter
+        elif not limited:
+            selected = None
+        elif bucket == "download" and self._download_limiter is not None:
+            selected = self._download_limiter
+        else:
+            selected = self._limiter
+        if selected is not None:
             wait_start = time.perf_counter()
             async with selected:  # gate at CALL SITE (aiolimiter caveat)
                 wait_ms = (time.perf_counter() - wait_start) * 1000.0
-                self._emit_limiter_wait(wait_ms)
+                # 261201-ej5: job-path events carry no source attribution, so a
+                # separate op is the only way to tell the image throttle apart in
+                # the rollups; every other bucket keeps ``acquire``.
+                self._emit_limiter_wait(
+                    wait_ms, "acquire:image" if bucket == "image" else "acquire"
+                )
                 return await self._send_emitting(
                     method, url, op=op, attempt=attempt, **kwargs
                 )
@@ -1777,7 +1842,7 @@ class SourceContext:
             pass
 
     @staticmethod
-    def _emit_limiter_wait(wait_ms: float) -> None:
+    def _emit_limiter_wait(wait_ms: float, op: str = "acquire") -> None:
         """Emit ``limiter-wait`` only when the acquire actually blocked (Open Q2)."""
         if wait_ms < _LIMITER_WAIT_EMIT_THRESHOLD_MS:
             return
@@ -1785,7 +1850,7 @@ class SourceContext:
         if collector is None:
             return
         try:
-            collector.emit_limiter_wait(duration_ms=wait_ms)
+            collector.emit_limiter_wait(duration_ms=wait_ms, op=op)
         except Exception:  # noqa: BLE001 — a metric failure must never break a request
             pass
 

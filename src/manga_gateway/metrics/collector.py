@@ -297,10 +297,12 @@ class Collector:
         *,
         outcome: str = "ok",
         duration_ms: float,
+        op: str = "acquire",
     ) -> None:
+        # 261201-ej5: ``op`` lets the image bucket label its waits ``acquire:image``.
         self._ingest(
             kind="limiter-wait",
-            op="acquire",
+            op=op,
             method=None,
             url=None,
             status=None,

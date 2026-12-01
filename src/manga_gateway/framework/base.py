@@ -158,6 +158,14 @@ class Source(ABC):
     # exposes only the single primary ``rate_limit_per_minute``; the download bucket
     # is gateway-internal.
     download_rate_limit_per_minute: int | None = None
+    # 261201-ej5 optional per-source IMAGE bucket. ``None`` (default, every source but
+    # the opted-in ones) ⇒ image fetches stay ungated, as before. An int provisions a
+    # THIRD per-source ``AsyncLimiter(n, time_period=1)`` keyed ``{key}:image`` for the
+    # byte fetches a source tags ``bucket="image"``. The 1 s period caps the burst at
+    # ``n`` — a 60 s bucket cannot, because it starts full. Never falls back onto the
+    # API limiter (image traffic must not drain search). NOT advertised in
+    # ``source_cap()``.
+    image_rate_limit_per_second: int | None = None
     # D-09 per-source enumeration-cache TTL override (seconds). ``None`` = use the
     # global ``settings.enum_cache_ttl_seconds`` default. A source whose feed is
     # unusually volatile/stable can shorten/lengthen its cache window; the app
