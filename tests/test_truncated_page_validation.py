@@ -28,7 +28,7 @@ import zipfile
 from typing import TYPE_CHECKING, Any
 
 import pytest
-from PIL import Image, ImageFile
+from PIL import AvifImagePlugin, Image, ImageFile
 
 from manga_gateway.jobs.model import JobStatus
 from manga_gateway.jobs.package import (
@@ -210,6 +210,37 @@ def test_avif_cut_at_and_just_after_every_top_level_box_boundary_is_rejected() -
     for boundary in boundaries[:-1]:
         for k in range(9):
             assert is_valid_image(avif[: boundary + k]) is False, (boundary, k)
+
+
+def test_avif_decoder_runtime_error_rejects_the_page_instead_of_escaping(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pillow's AVIF plugin raises ``RuntimeError`` when libavif fails a frame.
+
+    PR #389 review (#386): seen on real AVIF pages cut short and followed by junk
+    bytes. It must make the page invalid (so the engine re-fetches it), whether it
+    comes from ``Image.open`` or from the decode arbiter's ``load()``.
+    """
+    avif = _FIXTURES["avif"]
+    # Non-box trailing bytes send a complete AVIF to the decode arbiter (the box
+    # walk cannot decide). Not zeros: a zero size reads as a box running to EOF.
+    padded = avif + b"\xff" * 32
+    assert is_valid_image(padded) is True
+
+    def _boom(self: Image.Image, *a: Any, **kw: Any) -> Any:
+        raise RuntimeError("Failed to decode frame 0: Decoding of color planes failed")
+
+    with monkeypatch.context() as m:
+        # The AVIF plugin overrides ``load``, so patch its own class.
+        m.setattr(AvifImagePlugin.AvifImageFile, "load", _boom)
+        assert is_valid_image(padded) is False
+
+    def _open_boom(*a: Any, **kw: Any) -> Any:
+        raise RuntimeError("Failed to decode frame 0: Truncated data")
+
+    with monkeypatch.context() as m:
+        m.setattr(Image, "open", _open_boom)
+        assert is_valid_image(avif) is False
 
 
 def test_png_mid_chunk_cut_syntax_error_is_caught() -> None:

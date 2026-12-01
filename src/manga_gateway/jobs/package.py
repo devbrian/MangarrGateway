@@ -102,6 +102,11 @@ def staging_temp_glob(job_id: str, *, output_format: str) -> str:
 # ``struct.error`` are what Pillow's own parsers raise on a short PNG/GIF chunk
 # read (its decode loop catches exactly these as "truncated png/gif"); they
 # surface from open/verify when ``ImageFile.LOAD_TRUNCATED_IMAGES`` is on.
+# ``RuntimeError`` is what Pillow's AVIF plugin raises when libavif fails a frame
+# ("Failed to decode frame 0: Decoding of color planes failed") — reproduced on real
+# AVIF pages cut short and followed by junk bytes, where the box walk defers to the
+# decode arbiter; uncaught it failed the whole job instead of re-fetching the page
+# (PR #389 review, #386).
 _PILLOW_ERRORS = (
     UnidentifiedImageError,
     OSError,
@@ -109,6 +114,7 @@ _PILLOW_ERRORS = (
     SyntaxError,
     IndexError,
     struct.error,
+    RuntimeError,
     Image.DecompressionBombError,
 )
 
