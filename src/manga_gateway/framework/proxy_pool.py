@@ -237,13 +237,22 @@ class ProxyPool:
             return None
         return self._rng.choice(available)
 
-    def mark_failed(self, proxy: PooledProxy) -> None:
-        """Cool ``proxy`` down for ``cooldown_seconds`` from now (identity-only log)."""
-        self._cooldowns[proxy.selection_key] = self._clock() + self._cooldown_seconds
+    def mark_failed(
+        self, proxy: PooledProxy, *, cooldown_seconds: float | None = None
+    ) -> None:
+        """Cool ``proxy`` down for ``cooldown_seconds`` from now (identity-only log).
+
+        ``cooldown_seconds=None`` uses the pool default; a caller may pass a longer one
+        (a placeholder-serving proxy, 261201-39j).
+        """
+        seconds = (
+            self._cooldown_seconds if cooldown_seconds is None else cooldown_seconds
+        )
+        self._cooldowns[proxy.selection_key] = self._clock() + seconds
         _log.info(
             "image proxy %s cooled down for %.0fs after a failed fetch",
             proxy.identity,  # host:port only — NEVER creds (T-4im-01)
-            self._cooldown_seconds,
+            seconds,
         )
 
     def transport_for(self, proxy: PooledProxy) -> Transport:

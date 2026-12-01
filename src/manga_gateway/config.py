@@ -224,6 +224,11 @@ class Settings(BaseSettings):
     # ``acquire`` offers it again. ge=0.0: 0 disables the cooldown (every proxy always
     # immediately re-eligible).
     image_proxy_cooldown_seconds: float = Field(default=300.0, ge=0.0)
+    # 261201-39j: the LONGER cooldown for a proxy whose IP the source answers with its
+    # placeholder image (mangadot keys "Read at …" on the egress IP). That is a property
+    # of the IP, not a transient failure, so the 300s default would hand it back to fail
+    # one more job every 5 min. ge=0.0 like the default knob.
+    image_proxy_placeholder_cooldown_seconds: float = Field(default=3600.0, ge=0.0)
     # Per-page proxy attempts: 1 initial + 2 retries-with-a-different-proxy (the locked
     # spec). ge=1: at least one attempt must be made.
     image_proxy_max_attempts: int = Field(default=3, ge=1)

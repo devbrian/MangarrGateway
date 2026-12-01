@@ -91,6 +91,7 @@ class SourcePinnedProxies:
         *,
         exclude: set[str],
         failed: PooledProxy | None = None,
+        cooldown_seconds: float | None = None,
     ) -> PooledProxy | None:
         """Cool the current pin down + pin a DIFFERENT proxy for ``source_key``.
 
@@ -109,7 +110,9 @@ class SourcePinnedProxies:
         ``exclude``, the current pin is returned unchanged — no cooldown, no acquire —
         so N concurrent failures on one pin rotate it ONCE instead of cooling N-1
         healthy proxies and discarding the clearance minted on the new pin.
-        ``failed=None`` keeps the legacy unconditional rotation.
+        ``failed=None`` keeps the legacy unconditional rotation. ``cooldown_seconds``
+        overrides the pool's default cooldown for the old pin (placeholder-serving
+        proxies sit out longer, 261201-39j); ``None`` keeps the default.
         """
         if self._pool is None:
             return None
@@ -126,7 +129,8 @@ class SourcePinnedProxies:
             return current  # a sibling already rotated off ``failed`` — adopt
         old = self._pins.pop(source_key, None)
         if old is not None:
-            self._pool.mark_failed(old)  # cooldown + host:port-only log (T-4im-01)
+            # cooldown + host:port-only log (T-4im-01)
+            self._pool.mark_failed(old, cooldown_seconds=cooldown_seconds)
         acquired = self._pool.acquire(exclude=exclude)
         if acquired is None:
             return None

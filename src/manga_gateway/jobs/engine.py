@@ -125,7 +125,7 @@ if TYPE_CHECKING:
     from ..config import Settings
     from ..framework.antibot import AntiBotSolver
     from ..framework.health import SourceHealth
-    from ..framework.proxy_pool import ProxyPool
+    from ..framework.proxy_pool import PooledProxy, ProxyPool
     from ..framework.ratelimit import RateLimiter
     from ..framework.registry import SourceRegistry
     from ..framework.session import SessionManager
@@ -323,20 +323,6 @@ class JobEngine:
         job.download_started_at = _now_iso()
         await self._transition(job, JobStatus.DOWNLOADING)
         pages = await self._fetch_all_pages(job, source, ctx, manifest)
-        # debug ``mangadot-placeholder-pages`` (guard part 2): every page byte-identical
-        # is one static substitute answered for every page URL — a placeholder variant
-        # whose digest is not (yet) in ``placeholder_image_sha256``. Fail loudly instead
-        # of publishing a "completed" CBZ of N copies of it. Opt-in per source via the
-        # ``reject_uniform_pages`` class attr (never named by key here); a single page
-        # is never judged.
-        if getattr(source, "reject_uniform_pages", False) and await asyncio.to_thread(
-            pages_all_identical, pages
-        ):
-            raise SourceError(
-                "source_unavailable",
-                f"all {len(pages)} pages are byte-identical — the source served one "
-                "placeholder image for every page, not the chapter",
-            )
 
         # archiving → package to the requested format, atomic publish (D-26).
         await self._transition(job, JobStatus.ARCHIVING)
@@ -443,6 +429,11 @@ class JobEngine:
         placeholder_digests: frozenset[str] = getattr(
             source, "placeholder_image_sha256", frozenset()
         )
+        # 261201-39j: the source pin that served each page (selection_key -> proxy),
+        # so a placeholder guard hit rotates the pin off the IP that served it.
+        # Stays empty for a source not routed through the pin.
+        page_pins: dict[str, PooledProxy] = {}
+        placeholder_cooldown = self._settings.image_proxy_placeholder_cooldown_seconds
 
         async def _one(index: int, url: str) -> None:
             # 260628-t5u: the is_valid_image check MUST live inside the retry scope.
@@ -515,9 +506,18 @@ class JobEngine:
             # instead of packaging it. NOT retried: the substitute is deterministic for
             # the request identity (mangadot keys it on the User-Agent), so a re-fetch
             # only re-receives it. An exact digest can never match a legitimate page.
+            served = ctx.served_pin()  # same task as the fetch above (261201-39j)
+            if served is not None:
+                page_pins[served.selection_key] = served
             if placeholder_digests:
                 digest = await asyncio.to_thread(page_sha256, content)
                 if digest in placeholder_digests:
+                    # 261201-39j: mangadot keys the placeholder on the egress IP too —
+                    # move the pin off it so the NEXT job goes out elsewhere. This job
+                    # still fails (Mangarr re-grabs). No-op for a non-pin source.
+                    ctx.rotate_pin_off_placeholder(
+                        served, cooldown_seconds=placeholder_cooldown
+                    )
                     raise SourceError(
                         "source_unavailable",
                         f"page {index + 1} is the source's known placeholder image "
@@ -556,7 +556,27 @@ class JobEngine:
                 raise _StaleManifest from None
             raise eg.exceptions[0] from None
 
-        return [p for p in results if p is not None]
+        pages = [p for p in results if p is not None]
+        # debug ``mangadot-placeholder-pages`` (guard part 2): every page byte-identical
+        # is one static substitute answered for every page URL — a placeholder variant
+        # whose digest is not (yet) in ``placeholder_image_sha256``. Fail loudly instead
+        # of publishing a "completed" CBZ of N copies of it. Opt-in per source via the
+        # ``reject_uniform_pages`` class attr (never named by key here); a single page
+        # is never judged. Checked here (the final pass) rather than after
+        # ``_fetch_all_pages`` so the per-page served pins are in scope (261201-39j).
+        if getattr(source, "reject_uniform_pages", False) and await asyncio.to_thread(
+            pages_all_identical, pages
+        ):
+            for pin in page_pins.values():
+                ctx.rotate_pin_off_placeholder(
+                    pin, cooldown_seconds=placeholder_cooldown
+                )
+            raise SourceError(
+                "source_unavailable",
+                f"all {len(pages)} pages are byte-identical — the source served one "
+                "placeholder image for every page, not the chapter",
+            )
+        return pages
 
     # ─────────────────────────── helpers ───────────────────────────
 

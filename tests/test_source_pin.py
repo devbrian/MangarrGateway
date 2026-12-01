@@ -21,6 +21,8 @@ import asyncio
 import json
 import logging
 import random
+import time
+from typing import TYPE_CHECKING
 
 import httpx
 import pytest
@@ -34,10 +36,23 @@ from manga_gateway.framework.context import SourceContext
 from manga_gateway.framework.errors import SourceError
 from manga_gateway.framework.proxy_pool import PooledProxy, ProxyPool
 from manga_gateway.framework.ratelimit import RateLimiter
+from manga_gateway.framework.registry import SourceRegistry
 from manga_gateway.framework.session import SessionManager
 from manga_gateway.framework.source_pin import SourcePinnedProxies
 from manga_gateway.handles.store import HandleStore
+from manga_gateway.jobs.engine import JobEngine
+from manga_gateway.jobs.model import JobStatus
+from manga_gateway.jobs.store import open_store
 from manga_gateway.models.search import Release, SearchRequest
+from manga_gateway.sources.mangadot import MangadotSource
+
+from .test_job_engine import _make_job
+from .test_placeholder_guard import _distinct_png, _placeholder
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from manga_gateway.jobs.store import JobStore
 
 TEST_API_KEY = "test-key-deterministic-0123456789"
 # Obviously-fake values — NEVER a real proxy credential (T-4im-01). The password is a
@@ -691,3 +706,271 @@ async def test_non_pin_source_solver_error_is_unchanged() -> None:
         assert pool._cooldowns == {}
     finally:
         await pool.aclose()
+
+
+# ───── placeholder pages served by the pinned IP rotate the pin (261201-39j) ─────
+#
+# Production 2026-12-01: mangadot also keys its "Read at mangadot.net" placeholder on
+# the egress IP. With the pin on such a proxy, searches and solves worked but 17/17
+# downloads failed the PR #384 placeholder guard, and nothing moved the pin off it.
+
+_PLACEHOLDER_COOLDOWN_S = 3600.0
+
+
+class _ImageNet:
+    """Per-proxy image transports: ``bad`` ports answer every page with ``content_bad``
+    (the placeholder), the rest with a distinct valid PNG per URL. An optional barrier
+    holds bad-port responses until ``barrier_n`` are in flight (concurrent jobs)."""
+
+    def __init__(self, content_bad: bytes) -> None:
+        self.bad: set[int] = set()
+        self.content_bad = content_bad
+        self.calls: dict[int, int] = {}
+        self.barrier: asyncio.Event | None = None
+        self.barrier_n = 0
+        self._bad_calls = 0
+
+    def factory(self, settings: object, *, proxy_override: object) -> _ImageTransport:
+        assert isinstance(proxy_override, httpx.Proxy)
+        port = proxy_override.url.port
+        assert port is not None
+        return _ImageTransport(port, self)
+
+
+class _ImageTransport:
+    def __init__(self, port: int, net: _ImageNet) -> None:
+        self.port = port
+        self.net = net
+
+    async def request(self, method: str, url: str, **kwargs: object) -> httpx.Response:
+        net = self.net
+        net.calls[self.port] = net.calls.get(self.port, 0) + 1
+        req = httpx.Request(method, url)
+        if self.port in net.bad:
+            net._bad_calls += 1
+            if net.barrier is not None:
+                if net._bad_calls >= net.barrier_n:
+                    net.barrier.set()
+                await net.barrier.wait()
+            return httpx.Response(200, content=net.content_bad, request=req)
+        return httpx.Response(200, content=_distinct_png(hash(url) % 997), request=req)
+
+    async def aclose(self) -> None:
+        pass
+
+
+class _PinnedPageSource:
+    """A pin-routed source (the class attr the framework reads) whose pages ride
+    ``ctx.get_bytes`` — i.e. the source pin — carrying mangadot's real guard attrs."""
+
+    key = "mangadot"
+    rate_limit_per_minute = 6000
+    reresolve_manifest_on_403 = True
+    solve_search_via_proxy_pool = True
+    placeholder_image_sha256 = MangadotSource.placeholder_image_sha256
+    reject_uniform_pages = True
+
+    def __init__(self, pages: int = 3) -> None:
+        self.urls = [
+            f"https://mangadot.net/chapters/m/c/{i:03d}.webp" for i in range(pages)
+        ]
+
+    async def fetch_manifest(self, chapter_id: str, ctx: SourceContext) -> list[str]:
+        return self.urls
+
+    async def fetch_image(self, url: str, ctx: SourceContext) -> bytes:
+        return await ctx.get_bytes(url)
+
+
+class _UnpinnedPageSource(_PinnedPageSource):
+    solve_search_via_proxy_pool = False
+
+
+def _engine(
+    source: object,
+    store: JobStore,
+    tmp_path: Path,
+    pins: SourcePinnedProxies,
+    session_transport: object,
+) -> JobEngine:
+    registry = SourceRegistry()
+    registry._sources[source.key] = lambda: source  # type: ignore[attr-defined,assignment]
+    settings = Settings(  # type: ignore[call-arg]
+        api_key=TEST_API_KEY,
+        output_root=str(tmp_path / "out"),
+        image_fetch_concurrency=4,
+        image_proxy_placeholder_cooldown_seconds=_PLACEHOLDER_COOLDOWN_S,
+    )
+    return JobEngine(
+        store=store,
+        registry=registry,
+        session=SessionManager(session_transport),  # type: ignore[arg-type]
+        ratelimiter=RateLimiter(),
+        handle_store=HandleStore(),
+        settings=settings,
+        source_pinned_proxies=pins,
+    )
+
+
+def _image_pool(net: _ImageNet, n: int) -> ProxyPool:
+    return ProxyPool(
+        [
+            PooledProxy(_FAKE_HOST, 8000 + i, _FAKE_USER, SecretStr(_FAKE_PASS))
+            for i in range(n)
+        ],
+        settings=_settings(),
+        cooldown_seconds=300.0,
+        transport_factory=net.factory,  # type: ignore[arg-type]
+        rng=random.Random(0),
+    )
+
+
+@pytest.mark.parametrize("uniform", [False, True], ids=["known-digest", "uniform"])
+async def test_placeholder_on_pinned_ip_rotates_pin_and_next_job_uses_new_pin(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, uniform: bool
+) -> None:
+    """261201-39j: a pin-routed job failing the placeholder guard (known digest, or
+    every page byte-identical) still fails, but moves the pin off the serving proxy
+    with the LONG placeholder cooldown; the next job downloads through the new pin."""
+    content_bad = _distinct_png(5) if uniform else _placeholder()
+    net = _ImageNet(content_bad)
+    pool = _image_pool(net, 4)
+    pins = SourcePinnedProxies(pool)
+    bad = pins.get_or_acquire("mangadot")
+    assert bad is not None
+    net.bad.add(bad.port)
+    store = await open_store(str(tmp_path / "jobs.db"))
+    engine = _engine(_PinnedPageSource(), store, tmp_path, pins, _ForbiddenTransport())
+    try:
+        job1 = _make_job(job_id="j_1", release_handle="h_1", source_key="mangadot")
+        await store.insert(job1)
+        with caplog.at_level(logging.INFO, logger="manga_gateway"):
+            await engine.run(job1)
+        assert job1.status == JobStatus.FAILED
+        assert job1.message is not None
+        assert ("byte-identical" if uniform else "known placeholder") in job1.message
+        new = pins.current("mangadot")
+        assert new is not None and new.port != bad.port
+        assert set(pool._cooldowns) == {bad.selection_key}
+        remaining = pool._cooldowns[bad.selection_key] - time.monotonic()
+        assert remaining > _PLACEHOLDER_COOLDOWN_S - 60  # the LONG cooldown, not 300s
+        assert "served placeholder pages" in caplog.text
+        assert _FAKE_PASS not in caplog.text
+        assert bad.selection_key not in caplog.text
+
+        bad_calls = net.calls[bad.port]
+        job2 = _make_job(job_id="j_2", release_handle="h_2", source_key="mangadot")
+        await store.insert(job2)
+        await engine.run(job2)
+        assert job2.status == JobStatus.COMPLETED
+        assert net.calls[bad.port] == bad_calls  # nothing more went out via bad IP
+        assert net.calls[new.port] >= 3
+    finally:
+        await store.close()
+        await pool.aclose()
+
+
+async def test_concurrent_placeholder_jobs_rotate_the_pin_once(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """261201-39j: 3 concurrent jobs all served placeholders by the same pinned IP.
+    Oracle: all 3 fail, the pin rotated ONCE (one cooldown, of the bad proxy only),
+    and a 4th job completes through the new pin."""
+    net = _ImageNet(_placeholder())
+    pool = _image_pool(net, 4)
+    pins = SourcePinnedProxies(pool)
+    bad = pins.get_or_acquire("mangadot")
+    assert bad is not None
+    net.bad.add(bad.port)
+    net.barrier = asyncio.Event()
+    net.barrier_n = 9  # 3 jobs x 3 pages all in flight on the bad IP
+    store = await open_store(str(tmp_path / "jobs.db"))
+    engine = _engine(_PinnedPageSource(), store, tmp_path, pins, _ForbiddenTransport())
+    try:
+        jobs = [
+            _make_job(job_id=f"j_{i}", release_handle=f"h_{i}", source_key="mangadot")
+            for i in range(3)
+        ]
+        for job in jobs:
+            await store.insert(job)
+        with caplog.at_level(logging.INFO, logger="manga_gateway"):
+            async with asyncio.timeout(10), asyncio.TaskGroup() as tg:
+                for job in jobs:
+                    tg.create_task(engine.run(job))
+        assert [j.status for j in jobs] == [JobStatus.FAILED] * 3
+        assert set(pool._cooldowns) == {bad.selection_key}
+        cooled = [r for r in caplog.records if "cooled down" in r.getMessage()]
+        assert len(cooled) == 1
+        new = pins.current("mangadot")
+        assert new is not None and new.port != bad.port
+
+        job4 = _make_job(job_id="j_4", release_handle="h_4", source_key="mangadot")
+        await store.insert(job4)
+        await engine.run(job4)
+        assert job4.status == JobStatus.COMPLETED
+        assert net.calls[new.port] >= 3
+    finally:
+        await store.close()
+        await pool.aclose()
+
+
+class _DirectPlaceholderTransport:
+    async def request(self, method: str, url: str, **kwargs: object) -> httpx.Response:
+        return httpx.Response(
+            200, content=_placeholder(), request=httpx.Request(method, url)
+        )
+
+    async def aclose(self) -> None:
+        pass
+
+
+async def test_non_pin_source_placeholder_rotates_nothing(tmp_path: Path) -> None:
+    """261201-39j: a source NOT routed through the pin fails the guard exactly as
+    before — no pin acquired, no cooldown."""
+    net = _ImageNet(_placeholder())
+    pool = _image_pool(net, 3)
+    pins = SourcePinnedProxies(pool)
+    store = await open_store(str(tmp_path / "jobs.db"))
+    engine = _engine(
+        _UnpinnedPageSource(), store, tmp_path, pins, _DirectPlaceholderTransport()
+    )
+    try:
+        job = _make_job(source_key="mangadot")
+        await store.insert(job)
+        await engine.run(job)
+        assert job.status == JobStatus.FAILED
+        assert job.message is not None and "known placeholder" in job.message
+        assert pins.current("mangadot") is None
+        assert pool._cooldowns == {}
+        assert net.calls == {}
+    finally:
+        await store.close()
+        await pool.aclose()
+
+
+@respx.mock
+async def test_held_clearance_is_not_reused_after_a_placeholder_rotation() -> None:
+    """261201-39j: after the pin rotates off a placeholder-serving IP, the clearance
+    held for that IP is not served on the new pin; the next solve runs on the new
+    pin."""
+    net = _Net()
+    pool = _net_pool(net, 3)
+    pins = SourcePinnedProxies(pool)
+    p1 = pins.get_or_acquire("mangadot")
+    assert p1 is not None
+    respx.post(f"{_SIDECAR}/solve").mock(side_effect=net.solve)
+    solver = _net_solver(pins)
+    ctx = _net_ctx(pins, solver)
+    try:
+        held = await solver.get_clearance("mangadot")
+        assert held is not None and held.cookies["cf_clearance"] == f"tok-{p1.port}"
+        ctx.rotate_pin_off_placeholder(p1, cooldown_seconds=_PLACEHOLDER_COOLDOWN_S)
+        p2 = _port(pins.current("mangadot"))
+        assert p2 != p1.port
+        assert await solver.get_clearance("mangadot", solve_if_missing=False) is None
+        fresh = await solver.get_clearance("mangadot")
+        assert fresh is not None and fresh.cookies["cf_clearance"] == f"tok-{p2}"
+        assert net.solves == [p1.port, p2]
+    finally:
+        await pool.aclose()
+        await solver.aclose()

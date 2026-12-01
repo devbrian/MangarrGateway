@@ -66,6 +66,13 @@ _log = logging.getLogger("manga_gateway")
 # pinning (STEP B) was layered on top of it.
 _ACTIVE_PROXY: ContextVar[PooledProxy | None] = ContextVar("active_proxy", default=None)
 
+# 261201-39j: the search pin that served the LAST successful request in this task
+# (None when it went out unpinned). Deliberately NOT reset by ``_request_response`` so
+# the awaiting caller in the same task (the engine's per-page ``_one``) can read which
+# IP served a page and rotate the pin off it when the bytes are a placeholder. Each
+# page runs in its own TaskGroup task, so concurrent pages never see each other's pin.
+_SERVED_PIN: ContextVar[PooledProxy | None] = ContextVar("served_pin", default=None)
+
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
@@ -1121,7 +1128,7 @@ class SourceContext:
             tried: set[str] = set()
             while True:
                 try:
-                    return await self._reconcile_request(
+                    resp = await self._reconcile_request(
                         url,
                         params=params,
                         limited=limited,
@@ -1133,6 +1140,10 @@ class SourceContext:
                         bucket=bucket,
                         pinned=pin_token is not None,
                     )
+                    _SERVED_PIN.set(
+                        _ACTIVE_PROXY.get() if pin_token is not None else None
+                    )
+                    return resp
                 except (httpx.TransportError, _PinSolveFailed) as exc:
                     # 261201-39j: a failed CF solve on the pin rotates it too, sharing
                     # the transport-error ``tried`` budget and the CAS ``rotate``.
@@ -1197,6 +1208,48 @@ class SourceContext:
         if pin is None:
             return None  # pool exhausted/disabled — egress unpinned
         return _ACTIVE_PROXY.set(pin)
+
+    @staticmethod
+    def served_pin() -> PooledProxy | None:
+        """The search pin that served this task's last successful request, or None.
+
+        261201-39j: read by the job engine right after a page fetch (same task) so a
+        placeholder page can be traced to the proxy IP that served it.
+        """
+        return _SERVED_PIN.get()
+
+    def rotate_pin_off_placeholder(
+        self, served: PooledProxy | None, *, cooldown_seconds: float
+    ) -> None:
+        """Rotate the source pin off ``served``, a proxy that served placeholder bytes.
+
+        261201-39j: mangadot serves its "Read at …" placeholder keyed on the proxy IP
+        too, so the job engine calls this when a job fails the placeholder guard
+        (PR #384). ``served`` (from :meth:`served_pin`) is cooled for
+        ``cooldown_seconds`` and the pin moves off it via the CAS ``rotate``, so N
+        concurrent failing jobs rotate once and the NEXT job egresses elsewhere. The
+        held clearance for the old IP is not reused on the new pin (AndroidSolver
+        ``_pin_matches``). No-op for a source not routed through the pin, or when the
+        page went out unpinned (the image-pool path never sets a search pin).
+        """
+        if (
+            served is None
+            or not self._solve_search_via_proxy_pool
+            or self._source_pins is None
+        ):
+            return
+        new_pin = self._source_pins.rotate(
+            self._source_key,
+            failed=served,
+            exclude={served.selection_key},
+            cooldown_seconds=cooldown_seconds,
+        )
+        _log.warning(
+            "proxy %s served placeholder pages (source=%s) — pin now on %s",
+            served.identity,  # host:port only — NEVER creds (T-39j-01)
+            self._source_key,
+            new_pin.identity if new_pin is not None else "none (pool exhausted)",
+        )
 
     async def _reconcile_request(
         self,
