@@ -87,6 +87,10 @@ class FakeWebView:
         # ``error`` frame — it does NOT run. The unchecked ``cdp_call`` reads that as
         # ``{}`` (success); ``cdp_call_checked`` raises (PR #384 review, round 2).
         self.rejects = rejects or (lambda method, params: False)
+        # ``nav_error``: ``Page.navigate`` to the challenge answers with this
+        # ``errorText`` and the document is NOT replaced (an aborted navigation).
+        self.nav_error: str | None = None
+        self.loader = "L0"  # the committed document's loaderId
         # ``override_fails``: what ``Emulation.setUserAgentOverride`` raises instead of
         # taking effect (PR #384 review) — the override then never governs any load.
         self.override_fails = override_fails
@@ -183,13 +187,23 @@ class FakeWebView:
             self.jar = None
         elif method == "Page.navigate":
             assert params is not None
+            if params["url"] == _CHALLENGE_URL and self.nav_error is not None:
+                return {"frameId": "main", "errorText": self.nav_error}
+            self._before_commit()
+            self.loader = f"L{int(self.loader[1:]) + 1}"
             if params["url"] == _CHALLENGE_URL:
                 self._load_challenge(self.override or self.device_ua)
             else:
                 self.page_ua = None  # the proxied egress echo page
+            return {"frameId": "main", "loaderId": self.loader}
+        elif method == "Page.getFrameTree":
+            return {"frameTree": {"frame": {"id": "main", "loaderId": self.loader}}}
         elif method == "Runtime.evaluate" and command_id == service._EGRESS_READ_CMD_ID:
             return {"result": {"value": _EGRESS_IP}}
         return {}
+
+    def _before_commit(self) -> None:
+        """Hook: what lands between a navigate being sent and its commit."""
 
     def extract_clearance(self, ws_url: str, host: str) -> ClearanceCookie | None:
         if self._pending is not None:
@@ -523,3 +537,18 @@ def test_override_user_agent_reports_an_absent_device_ua_as_not_applied(
         == "not_applied"
     )
     assert "Emulation.setUserAgentOverride" not in webview.methods
+
+
+@pytest.mark.parametrize("proxy", [None, _PROXY], ids=["direct", "proxied"])
+def test_solve_mints_nothing_when_the_challenge_navigation_reports_an_error(
+    monkeypatch: pytest.MonkeyPatch, proxy: dict[str, str] | None
+) -> None:
+    # PR #384 review (round 3): ``Page.navigate`` answers normally but with
+    # ``errorText`` — the navigation was aborted, so on the direct path the raw-UA
+    # launch load is STILL the page and a tap on it mints a raw-bound cookie that was
+    # returned with the persona UA. The reset step now fails on it, on both paths.
+    webview = FakeWebView()
+    webview.nav_error = "net::ERR_ABORTED"
+    with pytest.raises(SolveError, match="did not load the page"):
+        _pipeline(monkeypatch, webview).solve(_CHALLENGE_URL, _HOST, proxy=proxy)
+    assert webview.taps == 0

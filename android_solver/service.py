@@ -325,6 +325,12 @@ _EVAL_FRAME_EVAL_CMD_ID = 411
 _EVAL_DBG_RESUME_CMD_ID = 412
 _EVAL_XHR_BP_REMOVE_CMD_ID = 413
 _EVAL_DBG_DISABLE_CMD_ID = 414
+# PR #384 review (round 3): ``Page.getFrameTree`` poll confirming that the eval's
+# persona navigation COMMITTED (the frame carries the navigate's ``loaderId``) before
+# the jar snapshot that clearance provenance is measured against. Only on an eval that
+# asks for a clearance; bounded so an unconfirmed commit just withholds the clearance.
+_EVAL_COMMIT_CMD_ID = 415
+_EVAL_COMMIT_TIMEOUT_S = 5.0
 _API_PROBE_JS = (
     f"(function(){{var a=window.{_API_CLIENT_GLOBAL};"
     "return !!(a&&a.interceptors&&typeof a.get==='function');})()"
@@ -944,17 +950,22 @@ class AndroidSolvePipeline:
                     # navigated the page away). comix re-challenges the fresh load,
                     # so clear it with /solve's tap machinery before hydrating.
                     if with_clearance and ua_override == "applied":
-                        # PR #384 review (round 2): remember what the jar held BEFORE
-                        # this persona-session load, so a cookie issued DURING it can
-                        # be told from one that predates it. A read only — the jar,
-                        # the page and the warm state are untouched.
-                        jar_before = self._jar_clearance(ws_url, host)
-                    cdp_call(
-                        ws,
-                        "Page.navigate",
-                        {"url": challenge_url},
-                        command_id=_EVAL_NAV_CMD_ID,
-                    )
+                        # PR #384 review (rounds 2-3): the SAME navigation, but its
+                        # commit is confirmed and the jar is read right AFTER it, so
+                        # a cookie issued by the persona-loaded document can be told
+                        # from one that predates it. Reads only — the jar, the page
+                        # and the warm state are untouched; a plain data eval (the
+                        # ``else``) is byte-for-byte what it was.
+                        jar_before = self._navigate_and_snapshot_jar(
+                            ws, ws_url, host, challenge_url, deadline
+                        )
+                    else:
+                        cdp_call(
+                            ws,
+                            "Page.navigate",
+                            {"url": challenge_url},
+                            command_id=_EVAL_NAV_CMD_ID,
+                        )
                     self._clear_challenge_if_present(ws, ws_url, host, cancel, deadline)
                     self._wait_for_hydration(ws, wait_for, cancel, deadline)
                 # 261101-ryv: one site for both branches — make sure comix's signed
@@ -1199,6 +1210,59 @@ class AndroidSolvePipeline:
                 out.append({"url": url, "status": 200, "error": "body unavailable"})
         return out
 
+    def _navigate_and_snapshot_jar(
+        self,
+        ws: WebSocketLike,
+        ws_url: str,
+        host: str,
+        challenge_url: str,
+        deadline: float,
+    ) -> str | None | _Unread:
+        """Navigate to ``challenge_url``; return the jar's cookie AS OF THE COMMIT.
+
+        PR #384 review (round 3). Reading the jar BEFORE the navigate left a window:
+        a request the OLD document sent under the device UA (``am start`` relaunch,
+        or a load between CDP sessions) could still answer — and set
+        ``cf_clearance`` — after the read, and the changed value was then credited to
+        the persona load. The snapshot is therefore taken only once the new document
+        has COMMITTED: the old document's requests die with it, so any cookie whose
+        value differs from this snapshot was set by a response to the persona-loaded
+        document. (A request that outlives its document — ``keepalive`` / a Service
+        Worker fetch — is the one thing this cannot see; Cloudflare's challenge flow
+        issues the cookie to the challenge document itself.)
+
+        Returns :data:`_UNREAD` — nothing may be credited, the clearance is withheld
+        — when the browser REJECTS the navigate (a CDP ``error`` frame the unchecked
+        ``cdp_call`` read as success), reports ``errorText``, or the commit cannot be
+        confirmed in time. The eval itself then proceeds exactly as it always has.
+        """
+        try:
+            nav = cdp_call_checked(
+                ws, "Page.navigate", {"url": challenge_url}, command_id=_EVAL_NAV_CMD_ID
+            )
+        except CdpCommandError:
+            _log.warning(
+                "eval navigation rejected by the browser for host %s",
+                host,
+                exc_info=True,
+            )
+            return _UNREAD
+        loader_id = nav.get("loaderId")
+        if nav.get("errorText") or not isinstance(loader_id, str) or not loader_id:
+            return _UNREAD
+        limit = min(deadline, time.monotonic() + _EVAL_COMMIT_TIMEOUT_S)
+        while True:
+            try:
+                tree = cdp_call(ws, "Page.getFrameTree", command_id=_EVAL_COMMIT_CMD_ID)
+            except Exception:  # noqa: BLE001 — an unconfirmed commit only withholds
+                return _UNREAD
+            frame = (tree.get("frameTree") or {}).get("frame") or {}
+            if frame.get("loaderId") == loader_id:
+                return self._jar_clearance(ws_url, host)
+            if time.monotonic() >= limit:
+                return _UNREAD
+            time.sleep(self._frame_poll_interval_s)
+
     def _jar_clearance(self, ws_url: str, host: str) -> str | None | _Unread:
         """The jar's host-scoped ``cf_clearance`` VALUE, ``None`` if absent, or
         :data:`_UNREAD` when the read failed (then nothing can be proven fresh)."""
@@ -1225,9 +1289,10 @@ class AndroidSolvePipeline:
         raw-UA cookie. The jar is never cleared here (a page-holder's warm state must
         survive), so provenance is established by observation instead:
 
-          * a cookie whose value CHANGED across this session's persona-override load
-            (``jar_before`` → now) was set by a response to a persona-UA request →
-            remembered as persona-issued and returned;
+          * a cookie whose value differs from the jar AS OF THE COMMIT of this
+            session's persona-override navigation (``jar_before``, see
+            ``_navigate_and_snapshot_jar``) was set by a response to the
+            persona-loaded document → remembered as persona-issued and returned;
           * a cookie this pipeline already remembers as persona-issued is returned
             (the warm fast path keeps returning the same cookie);
           * anything else is WITHHELD (``None`` = the gateway's "mint not ready"; it
@@ -2172,12 +2237,25 @@ class AndroidSolvePipeline:
         A transport failure propagates unchanged (it already aborted the solve).
         """
         try:
-            cdp_call_checked(ws, method, params, command_id=command_id)
+            result = cdp_call_checked(ws, method, params, command_id=command_id)
         except CdpCommandError as exc:
             raise SolveError(
                 f"{method} was rejected by the browser; refusing to mint a clearance "
                 "whose issuing UA is unproven"
             ) from exc
+        error_text = result.get("errorText")
+        if error_text:
+            # PR #384 review (round 3): ``Page.navigate`` reports a navigation that
+            # did NOT load the document in ``errorText`` on an otherwise-successful
+            # response. Either an error page replaced the challenge (nothing can
+            # mint; fail now, not at the tap deadline) or the navigation was aborted
+            # and the raw-UA-loaded page is still there (its token would be
+            # unproven). A challenge page that DID load — including an HTTP 403
+            # interstitial — carries no ``errorText``.
+            raise SolveError(
+                f"{method} did not load the page ({error_text}); refusing to mint a "
+                "clearance whose issuing UA is unproven"
+            )
 
     def _override_user_agent(
         self, ws: WebSocketLike, port: int, *, command_id: int

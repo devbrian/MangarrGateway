@@ -52,6 +52,15 @@ class EvalWebView(FakeWebView):
         self.hydrated = False
         self.wipes = 0
         self.jar_reads = 0
+        # A response to a request the OLD document sent under the raw device UA that
+        # is still in flight when the eval navigates: it lands (and sets the cookie)
+        # after the navigate is sent but before the new document commits.
+        self.late_raw_response = False
+
+    def _before_commit(self) -> None:
+        if self.late_raw_response:
+            self.jar = _bound(_RAW_UA)
+            self.late_raw_response = False
 
     def force_stop_and_clear(self) -> None:
         self.wipes += 1
@@ -229,4 +238,78 @@ def test_plain_data_eval_is_unchanged_and_never_reads_the_jar(
 
     assert webview.jar_reads == 0
     assert "Page.navigate" not in webview.methods
+    _assert_warm_state_untouched(webview)
+
+
+def test_a_raw_ua_response_landing_during_the_navigation_is_not_credited(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PR #384 review (round 3). The jar was read BEFORE the navigate, so a response
+    to a raw-UA request of the old document that landed just after the read set a
+    cookie that then looked "changed across the persona navigation" and was returned
+    with the persona UA. The snapshot is now taken at the COMMIT, after the old
+    document — and its in-flight requests — are gone."""
+    webview = EvalWebView(challenged=False)  # the persona load itself issues nothing
+    webview.late_raw_response = True
+    pipeline = _eval_pipeline(monkeypatch, webview)
+
+    value, clearance = _eval(pipeline, with_clearance=True)
+
+    assert value == _VALUE
+    assert webview.jar == _bound(_RAW_UA)  # the late raw-UA cookie is in the jar
+    assert clearance is None  # … and is not paired with the persona
+    _assert_warm_state_untouched(webview)
+
+
+def test_a_persona_issue_after_a_late_raw_response_is_still_returned(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Same race, but the persona-loaded page IS challenged and issues its own cookie
+    # afterwards: that one is credited (the raw one it replaced never is).
+    webview = EvalWebView(challenged=True)
+    webview.late_raw_response = True
+    pipeline = _eval_pipeline(monkeypatch, webview)
+
+    _, clearance = _eval(pipeline, with_clearance=True)
+
+    assert clearance is not None
+    assert clearance.cf_clearance == _bound(clearance.user_agent) == _bound(_PERSONA_UA)
+    _assert_warm_state_untouched(webview)
+
+
+@pytest.mark.parametrize("failure", ["rejected", "error_text"])
+def test_a_navigation_that_did_not_commit_credits_nothing(
+    monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    """PR #384 review (round 3): the eval's navigate went through the unchecked call,
+    so a REJECTED navigation looked like a persona load. The old page — loaded under
+    the raw UA and still challenged — then cleared and its cookie was credited to the
+    persona. The eval itself still runs and returns its value, exactly as before."""
+    rejects = (lambda m, p: m == "Page.navigate") if failure == "rejected" else None
+    webview = EvalWebView(challenged=True, running=False)  # relaunch → raw-UA load
+    webview.rejects = rejects or webview.rejects
+    if failure == "error_text":
+        webview.nav_error = "net::ERR_ABORTED"
+    pipeline = _eval_pipeline(monkeypatch, webview)
+
+    value, clearance = _eval(pipeline, with_clearance=True)
+
+    assert value == _VALUE  # the eval is unaffected by the provenance bookkeeping
+    assert webview.jar == _bound(_RAW_UA)  # the raw-loaded page cleared itself
+    assert clearance is None
+    _assert_warm_state_untouched(webview)
+
+
+def test_plain_data_eval_navigation_is_the_unchecked_call_it_always_was(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A data eval that has to navigate makes NO commit probe and NO jar read.
+    webview = EvalWebView(challenged=True)
+    pipeline = _eval_pipeline(monkeypatch, webview)
+
+    assert _eval(pipeline) == _VALUE
+
+    assert webview.methods.count("Page.navigate") == 1
+    assert "Page.getFrameTree" not in webview.methods
+    assert webview.jar_reads == 0
     _assert_warm_state_untouched(webview)
