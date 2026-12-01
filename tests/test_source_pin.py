@@ -31,6 +31,7 @@ from manga_gateway.config import Settings
 from manga_gateway.framework.android_solver import AndroidSolver
 from manga_gateway.framework.base import Source
 from manga_gateway.framework.context import SourceContext
+from manga_gateway.framework.errors import SourceError
 from manga_gateway.framework.proxy_pool import PooledProxy, ProxyPool
 from manga_gateway.framework.ratelimit import RateLimiter
 from manga_gateway.framework.session import SessionManager
@@ -575,3 +576,118 @@ async def test_concurrent_failures_on_one_pin_rotate_once_and_share_one_solve(
     finally:
         await pool.aclose()
         await solver.aclose()
+
+
+@respx.mock
+async def test_solve_failure_on_pin_rotates_and_resolves_on_new_ip(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """261201-39j (c1): the sidecar cannot mint on P1 (504) and P1 challenges every
+    request. Oracle: the one request succeeds; /solve went to [P1, P2]; P2 is the pin
+    and P1 is cooled. Before the fix the 504 HTTPStatusError surfaced on P1."""
+    net = _Net()
+    pool = _net_pool(net, 3)
+    pins = SourcePinnedProxies(pool)
+    p1 = pins.get_or_acquire("mangadot")
+    assert p1 is not None
+    net.challenge_always.add(p1.port)
+    net.solve_fail.add(p1.port)
+    respx.post(f"{_SIDECAR}/solve").mock(side_effect=net.solve)
+    solver = _net_solver(pins)
+    solver._solve_max_attempts = 1  # one /solve per pin keeps the oracle exact
+    ctx = _net_ctx(pins, solver)
+    try:
+        with caplog.at_level(logging.INFO, logger="manga_gateway"):
+            assert await ctx.get_json("https://mangadot.net/api/x") == {"ok": True}
+        p2 = _port(pins.current("mangadot"))
+        assert net.solves == [p1.port, p2]
+        assert p2 != p1.port
+        assert set(pool._cooldowns) == {p1.selection_key}
+        assert "solve failed" in caplog.text
+        assert _FAKE_PASS not in caplog.text
+    finally:
+        await pool.aclose()
+        await solver.aclose()
+
+
+@respx.mock
+async def test_block_window_snapshot_is_not_replayed_on_a_rotated_pin() -> None:
+    """261201-39j (c2): every failed /solve is a block window (deadline 0). Request 1
+    mints tok-P1 on P1. Then P1 stops clearing. Oracle: request 2 still succeeds via
+    P2 and /solve went to [P1, P1, P2] — the old-IP snapshot (restored through the
+    block window) is NOT replayed on P2, and the block-window short-circuit does not
+    serve it either. Before the fix request 2 raised source_unavailable."""
+    net = _Net()
+    pool = _net_pool(net, 3)
+    pins = SourcePinnedProxies(pool)
+    p1 = pins.get_or_acquire("mangadot")
+    assert p1 is not None
+    respx.post(f"{_SIDECAR}/solve").mock(side_effect=net.solve)
+    solver = _net_solver(pins, solve_block_deadline_s=0.0)
+    ctx = _net_ctx(pins, solver)
+    try:
+        assert await ctx.get_json("https://mangadot.net/api/x") == {"ok": True}
+        assert net.solves == [p1.port]
+        net.challenge_always.add(p1.port)
+        net.solve_fail.add(p1.port)
+        assert await ctx.get_json("https://mangadot.net/api/x") == {"ok": True}
+        p2 = _port(pins.current("mangadot"))
+        assert p2 != p1.port
+        assert net.solves == [p1.port, p1.port, p2]
+    finally:
+        await pool.aclose()
+        await solver.aclose()
+
+
+@respx.mock
+async def test_solve_failure_rotation_is_bounded_by_the_attempt_budget() -> None:
+    """261201-39j (c3): no proxy can mint. Oracle: SourceError source_unavailable after
+    exactly ``image_proxy_max_attempts`` (3) /solve POSTs to 3 distinct proxies — and
+    ``retry_attempts=2`` does not multiply that (SourceError is not retried)."""
+    net = _Net()
+    pool = _net_pool(net, 5)
+    pins = SourcePinnedProxies(pool)
+    assert pins.get_or_acquire("mangadot") is not None
+    net.solve_fail.update(8000 + i for i in range(5))
+    respx.post(f"{_SIDECAR}/solve").mock(side_effect=net.solve)
+    solver = _net_solver(pins)
+    solver._solve_max_attempts = 1
+    ctx = _net_ctx(pins, solver, retry_attempts=2, image_proxy_max_attempts=3)
+    try:
+        with pytest.raises(SourceError) as exc_info:
+            await ctx.get_json("https://mangadot.net/api/x")
+        assert exc_info.value.code == "source_unavailable"
+        assert len(net.solves) == 3
+        assert len(set(net.solves)) == 3
+    finally:
+        await pool.aclose()
+        await solver.aclose()
+
+
+class _Raising504Solver:
+    async def get_clearance(self, source_key: str) -> object:
+        req = httpx.Request("POST", f"{_SIDECAR}/solve")
+        raise httpx.HTTPStatusError(
+            "504", request=req, response=httpx.Response(504, request=req)
+        )
+
+
+async def test_non_pin_source_solver_error_is_unchanged() -> None:
+    """261201-39j (d): a source NOT routed through the pin (pins wired, opt-in False)
+    surfaces a solver HTTPStatusError exactly as before — no pin, no cooldown."""
+    net = _Net()
+    pool = _net_pool(net, 3)
+    pins = SourcePinnedProxies(pool)
+    ctx = _net_ctx(
+        pins,
+        _Raising504Solver(),
+        solve_search_via_proxy_pool=False,
+        cloudflare_challenge_optional=False,
+    )
+    try:
+        with pytest.raises(httpx.HTTPStatusError):
+            await ctx.get_json("https://mangadot.net/api/x")
+        assert pins.current("mangadot") is None
+        assert pool._cooldowns == {}
+    finally:
+        await pool.aclose()
