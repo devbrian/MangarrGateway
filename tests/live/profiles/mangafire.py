@@ -9,12 +9,13 @@ structurally separate).
 
 New JSON API (260706-hgu)
 -------------------------
-MangaFire rewrote its frontend to a React SPA backed by a plain, unsigned ``GET /api/*``
-JSON REST API. Search (``/api/titles``), the chapter list
-(``/api/titles/{hid}/chapters``), and the manifest (``/api/chapters/{id}``) all answer
-cold over plain httpx — no vrf, no browser, no descramble. The image CDN
-(``mfcdnN.xyz``) is unchanged and still IP-bans datacenter egress, so the download smoke
-exercises the proxy-pool image fetch.
+MangaFire rewrote its frontend to a React SPA backed by a ``GET /api/*`` JSON REST API.
+Since mangafire-vrf-signer-missing the API is ``/api/v2`` — search (``/titles``), the
+chapter list (``/titles/{id}/chapters``) and the manifest (``/chapters/{id}``) — with
+every call ``vrf``-signed and every body AES-GCM encrypted by the site's own axios
+interceptors, which the source runs in QuickJS over plain httpx (no browser, no
+descramble). The image CDN (``mfcdnN.xyz``) is unchanged and still IP-bans datacenter
+egress, so the download smoke exercises the proxy-pool image fetch.
 
 Anti-bot expectations (D-16)
 ----------------------------
@@ -27,10 +28,10 @@ Anti-bot expectations (D-16)
   that trips a managed challenge degrades gracefully; once the nightly confirms the cold
   JSON path holds on the deploy host this can drop to ``False``.
 
-Release shape: MangaFire releases carry the title ``hid`` as the leading guid segment
+Release shape: MangaFire releases carry the hash title key as the leading guid segment
 (``mangafire:{hid}:ch-{number}:{lang}:{chapterId}``) and expose it as
-``ids.mangafireHid`` (plus the numeric ``ids.mangafireTitleId``); the smoke modules key
-on ``id_field = "mangafireHid"``.
+``ids.mangafireHid`` (the numeric ``ids.mangafireTitleId`` went away with the v1 API);
+the smoke modules key on ``id_field = "mangafireHid"``.
 
 Default-query selection
 -----------------------
