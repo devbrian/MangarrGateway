@@ -47,7 +47,7 @@ import zlib
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Literal
-from urllib.parse import urljoin, urlparse
+from urllib.parse import unquote, urljoin, urlparse
 
 import quickjs
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -135,9 +135,18 @@ class VrfSignerError(SourceError):
     """
 
     def __init__(
-        self, reason: Reason, detail: str, *, status: int | None = None
+        self,
+        reason: Reason,
+        detail: str,
+        *,
+        status: int | None = None,
+        runtime_retired: bool = False,
     ) -> None:
         self.reason: Reason = reason
+        # PR #384 review (round 3): THIS sign/decode found its runtime retired (or
+        # retired it). The source retries on this — the failure's own cause — never
+        # on the shared runtime's flag, which another request may have set.
+        self.runtime_retired = runtime_retired
         super().__init__(
             "source_unavailable",
             f"mangafire vrf signer: {_REASON_TEXT[reason]}: {detail}",
@@ -637,6 +646,10 @@ def _crypto_op(op: Mapping[str, Any]) -> bytes:
     raise ValueError(f"unsupported op {kind!r}")
 
 
+class _RetiredRuntime(RuntimeError):
+    """A call reached a runtime an earlier unsettled call already retired."""
+
+
 class _UnsettledCall(RuntimeError):
     """A sign/decode left the engine MID-FLIGHT (PR #384 review, round 2).
 
@@ -666,14 +679,22 @@ def _drain_jobs(ctx: Any, deadline: float) -> None:
     raise _UnsettledCall("runaway promise job queue")
 
 
-def _run_async(ctx: Any, fn_js: str) -> Any:
+def _run_async(ctx: Any, fn_js: str, deadline: float | None = None) -> Any:
     """Run ``fn_js`` (a JS function expression returning a value or promise) to
     settlement, servicing bridged ops; returns the JSON-decoded result.
 
+    ONE ``deadline`` bounds the whole call (default: ``_CALL_BUDGET_S`` from now; a
+    build passes its own so the probe sign does not start a second budget). It is
+    checked before every engine entry and once more before returning (PR #384 review,
+    round 3), so a call never reports success past its budget; the per-entry engine
+    limit bounds the overshoot of the entry in progress.
+
     MUST be called on ``_JS_THREAD``.
     """
-    try:
+    if deadline is None:
         deadline = time.monotonic() + _CALL_BUDGET_S
+    try:
+        _check_budget(deadline)
         ctx.eval(f"__mfStart({fn_js});")
         for _ in range(_MAX_BRIDGE_ROUNDS):
             _drain_jobs(ctx, deadline)
@@ -690,14 +711,22 @@ def _run_async(ctx: Any, fn_js: str) -> Any:
                 ctx.eval(
                     f"__mfSettle({int(op['id'])}, true, {json.dumps(result.hex())})"
                 )
+        else:
+            # PR #384 review (round 3): the last round's settles were never drained,
+            # so a continuation is still queued even if the result slot is already
+            # filled. The generation guard protects that slot, not the module's own
+            # state — the call is unsettled.
+            raise _UnsettledCall("bridge round limit reached with work still queued")
+        _check_budget(deadline)
         raw = ctx.eval("JSON.stringify(__mfRes === undefined ? null : __mfRes)")
+        res = json.loads(raw) if isinstance(raw, str) else None
+        _check_budget(deadline)
     except _UnsettledCall:
         raise
     except Exception as exc:
         # An engine timeout / exception between ``__mfStart`` and the result read
         # leaves the call's jobs and ops queued exactly like a spent budget does.
         raise _UnsettledCall(str(exc)) from exc
-    res = json.loads(raw) if isinstance(raw, str) else None
     if not isinstance(res, dict):
         raise _UnsettledCall("signer call never settled")
     if not res.get("ok"):
@@ -745,6 +774,10 @@ class MangaFireProtection:
             ) from exc
 
     def _build(self, script: str, boot: Mapping[str, str]) -> Any:
+        # PR #384 review (round 3): ONE budget for the whole build — module eval,
+        # startup drain, wiring, the unsigned probe and the probe sign — checked
+        # before each engine entry. (A live build takes ~0.4 s.)
+        deadline = time.monotonic() + _CALL_BUDGET_S
         ctx = quickjs.Context()
         ctx.set_memory_limit(_MEMORY_LIMIT)  # limits FIRST, before any third-party JS
         ctx.set_time_limit(_TIME_LIMIT_S)
@@ -753,8 +786,10 @@ class MangaFireProtection:
         ctx.eval(_DRIVER_JS)
         for name, value in boot.items():
             ctx.eval(f"window[{json.dumps(name)}] = {json.dumps(value)};")
+        _check_budget(deadline)
         ctx.eval(script)
-        _drain_jobs(ctx, time.monotonic() + _CALL_BUDGET_S)
+        _drain_jobs(ctx, deadline)
+        _check_budget(deadline)
         ref = self.ref
         args = ", ".join(
             json.dumps(v)
@@ -770,10 +805,11 @@ class MangaFireProtection:
             raise VrfSignerError("not_exposed", f"{ref.module_url}: {wired}")
         # Behaviour check: the interceptor must change the probe URL (add the token
         # param — named ``vrf`` today, but the name is the chunk's business).
+        _check_budget(deadline)
         unsigned = ctx.eval(
             f"__mfUnsigned({json.dumps(_PROBE_PATH)}, {json.dumps(_PROBE_PARAMS)})"
         )
-        signed = self._sign_on_thread(ctx, _PROBE_PATH, _PROBE_PARAMS)
+        signed = self._sign_on_thread(ctx, _PROBE_PATH, _PROBE_PARAMS, deadline)
         if urlparse(signed).query == urlparse(str(unsigned)).query:
             raise VrfSignerError(
                 "not_exposed",
@@ -781,31 +817,52 @@ class MangaFireProtection:
             )
         return ctx
 
-    def _sign_on_thread(self, ctx: Any, path: str, params: Mapping[str, Any]) -> str:
+    def _sign_on_thread(
+        self,
+        ctx: Any,
+        path: str,
+        params: Mapping[str, Any],
+        deadline: float | None = None,
+    ) -> str:
         fn = f"__mfSignFn({json.dumps(path)}, {json.dumps(dict(params))})"
         try:
-            url = self._run(ctx, fn)
+            url = self._run(ctx, fn, deadline)
         except Exception as exc:
-            raise VrfSignerError("not_exposed", f"sign failed: {exc}") from exc
+            raise VrfSignerError(
+                "not_exposed",
+                f"sign failed: {exc}",
+                runtime_retired=isinstance(exc, (_UnsettledCall, _RetiredRuntime)),
+            ) from exc
         if not isinstance(url, str) or not url:
             raise VrfSignerError("not_exposed", "sign returned no URL")
         absolute = urljoin(f"{SITE_ORIGIN}/", url)
         parsed = urlparse(absolute)
-        # Untrusted engine output → never fetch anything but the API host over https.
-        if parsed.scheme != "https" or parsed.hostname != _SITE_HOST:
-            raise VrfSignerError("not_exposed", f"signer produced off-site URL {url!r}")
+        # Untrusted engine output → the gateway chose the endpoint, the site's code
+        # only signs it. Pin https + the bare API host (``netloc``: no port, no
+        # userinfo) + the EXACT path that was asked for; only the query — where the
+        # interceptor serializes the params and appends its token — is the chunk's
+        # (PR #384 review, round 3; the live interceptor returns exactly this shape).
+        if (
+            parsed.scheme != "https"
+            or parsed.netloc.lower() != _SITE_HOST
+            or unquote(parsed.path) != unquote(f"{self.api_base}{path}")
+        ):
+            raise VrfSignerError(
+                "not_exposed",
+                f"signer produced a URL off the requested endpoint: {url!r}",
+            )
         return absolute
 
-    def _run(self, ctx: Any, fn_js: str) -> Any:
+    def _run(self, ctx: Any, fn_js: str, deadline: float | None = None) -> Any:
         """:func:`_run_async`, retiring this runtime when the call is left unsettled.
 
         MUST be called on ``_JS_THREAD`` (which serializes every call, so the flag is
         read and written by one thread).
         """
         if self.retired:
-            raise RuntimeError("signer runtime retired after an unsettled call")
+            raise _RetiredRuntime("signer runtime retired after an unsettled call")
         try:
-            return _run_async(ctx, fn_js)
+            return _run_async(ctx, fn_js, deadline)
         except _UnsettledCall:
             self.retired = True
             raise
@@ -832,4 +889,8 @@ class MangaFireProtection:
         try:
             return _JS_THREAD.submit(self._run, self._ctx, fn).result()
         except Exception as exc:
-            raise VrfSignerError("decode", str(exc)) from exc
+            raise VrfSignerError(
+                "decode",
+                str(exc),
+                runtime_retired=isinstance(exc, (_UnsettledCall, _RetiredRuntime)),
+            ) from exc

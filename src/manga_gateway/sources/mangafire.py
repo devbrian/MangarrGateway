@@ -736,7 +736,14 @@ class MangaFireSource(Source):
         try:
             return await _call(signer)
         except SourceError as exc:
-            if exc.status != 403 and not undecodable and not signer.retired:
+            # ``runtime_retired`` is carried by THIS attempt's own sign/decode failure
+            # (PR #384 review, round 3) — never read off the shared runtime, whose
+            # flag another request may have set while this one's GET was in flight.
+            if (
+                exc.status != 403
+                and not undecodable
+                and not getattr(exc, "runtime_retired", False)
+            ):
                 raise
         # ``stale=signer`` keeps the identity check: a concurrent caller's FRESH
         # runtime is reused, never dropped (261101-r4c).

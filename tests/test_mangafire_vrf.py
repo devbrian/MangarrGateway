@@ -530,30 +530,131 @@ def test_a_rejected_promise_is_settled_and_does_not_retire_the_runtime() -> None
     assert prot.decode(200, {"x-enc": "1"}, encrypted_body({"ok": 1})) == {"ok": 1}
 
 
-@pytest.mark.parametrize(
-    "failure",
-    [
-        InterruptedError("interrupted"),  # the per-call engine time limit
-        ValueError("bad bridge payload"),  # an exception inside a bridge round
-    ],
-)
-def test_pre_existing_mid_flight_failures_also_retire_the_runtime(
-    monkeypatch: pytest.MonkeyPatch, failure: Exception
+def test_an_engine_interruption_mid_drain_retires_the_runtime(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # The per-call engine time limit surfaces as an exception out of the job drain.
     prot = _protection()
-    real = mangafire_vrf._drain_jobs
-    calls = {"n": 0}
 
-    def flaky(ctx: Any, deadline: float) -> None:
-        calls["n"] += 1
-        if calls["n"] == 1:
-            raise failure
-        real(ctx, deadline)
+    def interrupted(ctx: Any, deadline: float) -> None:
+        raise InterruptedError("interrupted")
 
-    monkeypatch.setattr(mangafire_vrf, "_drain_jobs", flaky)
-    with pytest.raises(VrfSignerError):
+    monkeypatch.setattr(mangafire_vrf, "_drain_jobs", interrupted)
+    with pytest.raises(VrfSignerError) as ei:
         prot.sign("/titles", {"keyword": "x"})
+    assert ei.value.runtime_retired is True
     assert prot.retired is True
+
+
+def test_a_failure_at_the_bridge_boundary_retires_the_runtime() -> None:
+    # The drain is fine; the BRIDGE hand-off is what breaks: ``__mfTake()`` yields
+    # something that is not the op list (real engine, no Python-side stub).
+    prot = _protection()
+    _on_js_thread(
+        lambda: prot._ctx.eval("__mfTake = function(){ return '{not json'; };")
+    )
+    with pytest.raises(VrfSignerError) as ei:
+        prot.sign("/titles", {"keyword": "x"})
+    assert ei.value.runtime_retired is True
+    assert prot.retired is True
+
+
+def test_reaching_the_bridge_round_limit_is_an_unsettled_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PR #384 review (round 3), real engine: the call's result settles at once, but a
+    side operation is still bridged when the round limit is hit — its continuation
+    stays queued. That used to RETURN the result and leave the continuation for the
+    next call to run."""
+    prot = _protection()
+    ctx = prot._ctx
+    fn = (
+        "function(){ crypto.subtle.digest('SHA-256', new Uint8Array([1]))"
+        ".then(function(){ globalThis.__late = (globalThis.__late || 0) + 1; });"
+        " return 'done'; }"
+    )
+    monkeypatch.setattr(mangafire_vrf, "_MAX_BRIDGE_ROUNDS", 1)
+    with pytest.raises(mangafire_vrf._UnsettledCall, match="round limit"):
+        _on_js_thread(lambda: mangafire_vrf._run_async(ctx, fn))
+    monkeypatch.undo()
+    # Within the limit the same call drains fully and returns normally.
+    assert _on_js_thread(lambda: mangafire_vrf._run_async(ctx, fn)) == "done"
+
+
+class _ScriptedCtx:
+    """A context with no jobs and no ops whose result read costs ``read_cost`` s."""
+
+    def __init__(self, clock: list[float], read_cost: float) -> None:
+        self.clock, self.read_cost = clock, read_cost
+
+    def execute_pending_job(self) -> bool:
+        return False
+
+    def eval(self, code: str) -> Any:
+        if code == "__mfTake()":
+            return "[]"
+        if code.startswith("JSON.stringify"):
+            self.clock[0] += self.read_cost
+            return '{"ok": true, "v": "late"}'
+        return None
+
+
+def test_a_result_read_that_overruns_the_budget_is_not_a_success(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # PR #384 review (round 3): nothing checked the deadline after the result was
+    # serialized, so a call could report success past its budget.
+    clock = [0.0]
+    monkeypatch.setattr(mangafire_vrf.time, "monotonic", lambda: clock[0])
+    slow = _ScriptedCtx(clock, mangafire_vrf._CALL_BUDGET_S + 1.0)
+    with pytest.raises(mangafire_vrf._UnsettledCall, match="time budget"):
+        mangafire_vrf._run_async(slow, "function(){}")
+    assert mangafire_vrf._run_async(_ScriptedCtx(clock, 0.0), "f") == "late"
+
+
+def test_a_build_has_one_budget_and_the_probe_does_not_restart_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PR #384 review (round 3): the module eval was not counted and the probe sign
+    started a fresh budget, so one build could hold the shared JS thread for several
+    budgets. Here the startup drain alone spends the budget: the build must stop
+    there and never enter the probe."""
+    files = bundle()
+    clock = [0.0]
+    monkeypatch.setattr(mangafire_vrf.time, "monotonic", lambda: clock[0])
+    real_drain = mangafire_vrf._drain_jobs
+    probes: list[str] = []
+
+    def slow_drain(ctx: Any, deadline: float) -> None:
+        real_drain(ctx, deadline)
+        clock[0] += mangafire_vrf._CALL_BUDGET_S + 1.0
+
+    def probe(ctx: Any, fn_js: str, deadline: float | None = None) -> Any:
+        probes.append(fn_js)
+        raise AssertionError("the probe ran after the build budget was spent")
+
+    monkeypatch.setattr(mangafire_vrf, "_drain_jobs", slow_drain)
+    monkeypatch.setattr(mangafire_vrf, "_run_async", probe)
+    with pytest.raises(VrfSignerError, match="time budget"):
+        _protection(files)
+    assert probes == []
+
+
+def test_the_probe_sign_runs_on_the_builds_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[float | None] = []
+    real = mangafire_vrf._run_async
+
+    def spy(ctx: Any, fn_js: str, deadline: float | None = None) -> Any:
+        seen.append(deadline)
+        return real(ctx, fn_js, deadline)
+
+    monkeypatch.setattr(mangafire_vrf, "_run_async", spy)
+    prot = _protection()
+    assert len(seen) == 1 and seen[0] is not None  # the build's own deadline
+    prot.sign("/titles", {"keyword": "x"})
+    assert seen[1] is None  # a normal call starts its own budget
 
 
 def test_missing_boot_key_leaves_url_unsigned_and_is_not_exposed() -> None:
@@ -573,7 +674,21 @@ def test_missing_boot_key_leaves_url_unsigned_and_is_not_exposed() -> None:
             signer_js(exports="export{Ur as a,ax as c,Vr as r};"),
             "request interceptor is not a function",
         ),
-        (signer_js(origin='"https://evil.example"'), "off-site URL"),
+        (signer_js(origin='"https://evil.example"'), "off the requested endpoint"),
+        # PR #384 review (round 3): the allowed HOST is not enough — the site's code
+        # must not pick the port, smuggle userinfo, or re-route the path.
+        (
+            signer_js(origin='"https://mangafire.to:8443"'),
+            "off the requested endpoint",
+        ),
+        (
+            signer_js(origin='"https://user@mangafire.to"'),
+            "off the requested endpoint",
+        ),
+        (
+            signer_js(origin='"https://mangafire.to/admin"'),
+            "off the requested endpoint",
+        ),
     ],
 )
 def test_broken_signer_chunk_is_not_exposed(signer: str, needle: str) -> None:
@@ -790,11 +905,11 @@ async def test_a_call_that_retires_the_runtime_recovers_on_a_fresh_one(
     real = mangafire_vrf._run_async
     state = {"tripped": False}
 
-    def once_unsettled(js_ctx: Any, fn_js: str) -> Any:
+    def once_unsettled(js_ctx: Any, fn_js: str, deadline: float | None = None) -> Any:
         if not state["tripped"]:
             state["tripped"] = True
             raise mangafire_vrf._UnsettledCall("signer call exceeded its time budget")
-        return real(js_ctx, fn_js)
+        return real(js_ctx, fn_js, deadline)
 
     monkeypatch.setattr(mangafire_vrf, "_run_async", once_unsettled)
 
@@ -805,6 +920,53 @@ async def test_a_call_that_retires_the_runtime_recovers_on_a_fresh_one(
     assert [c for c in ctx.api_calls if c[1].get("keyword") == "b"] == [
         ("/titles", {"keyword": "b"})
     ]
+
+
+@pytest.mark.asyncio
+async def test_another_requests_retirement_does_not_repeat_this_get() -> None:
+    """PR #384 review (round 3): request A signed fine and is waiting on HTTP when
+    request B retires the shared runtime. A's 429 is A's own failure — it must
+    propagate, not trigger a second GET because the SHARED flag happens to be set."""
+    release = asyncio.Event()
+    waiting = asyncio.Event()
+    throttled = SourceError("source_unavailable", "upstream 429", status=429)
+
+    class _HeldCtx(SignedApiCtx):
+        async def get_bytes_plain_with_headers(
+            self,
+            url: str,
+            *,
+            extra_headers: dict[str, str] | None = None,
+            limited: bool = False,
+        ) -> tuple[bytes, dict[str, str]]:
+            path, params, _ = parse_signed(url, self.key)
+            if params.get("keyword") != "a":
+                return await super().get_bytes_plain_with_headers(
+                    url, extra_headers=extra_headers, limited=limited
+                )
+            self.api_calls.append((path, params))
+            waiting.set()
+            await release.wait()
+            raise throttled
+
+    ctx = _HeldCtx()
+    src = MangaFireSource()
+    await src._signed_get_json("/titles", {"keyword": "warm"}, ctx)  # type: ignore[arg-type]
+    shared = src._signer
+    assert shared is not None
+
+    a = asyncio.create_task(src._signed_get_json("/titles", {"keyword": "a"}, ctx))  # type: ignore[arg-type]
+    await waiting.wait()  # A has signed and its GET is in flight
+    shared.retired = True  # … and B retires the runtime meanwhile
+    release.set()
+
+    with pytest.raises(SourceError) as ei:
+        await a
+    assert ei.value is throttled
+    assert [c for c in ctx.api_calls if c[1].get("keyword") == "a"] == [
+        ("/titles", {"keyword": "a"})
+    ]  # exactly one GET
+    assert ctx.bootstrap_count() == 1  # and no rebuild on A's account
 
 
 @pytest.mark.asyncio
