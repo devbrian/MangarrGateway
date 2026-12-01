@@ -67,6 +67,24 @@ def test_redact_url_noop_on_falsy() -> None:
     assert redact_url("") == ""
 
 
+# ── PR #384 review: a signed API URL's ``vrf`` signature ──────────────────────
+def test_redact_url_masks_the_vrf_signature_of_a_signed_api_url() -> None:
+    # MangaFire's signed URL (query + trailing vrf) is what the collector ingests.
+    url = "https://mangafire.to/api/v2/titles?keyword=blue+lock&limit=5&vrf=S1GNATURE-x"
+    out = redact_url(url)
+    assert out is not None
+    assert "S1GNATURE" not in out
+    assert "keyword=blue+lock" in out and "limit=5" in out  # forensic params kept
+    assert out.startswith("https://mangafire.to/api/v2/titles?")
+
+
+def test_redact_text_masks_a_vrf_signature_in_error_text() -> None:
+    line = "signer produced off-site URL 'https://x.test/api?page=2&vrf=S1GNATURE-x'"
+    out = redact_text(line)
+    assert "S1GNATURE" not in out
+    assert "page=2&vrf=***'" in out
+
+
 # ── redact_text: log-line pass (D-05) ────────────────────────────────────────
 def test_redact_text_masks_cf_clearance() -> None:
     line = "fetching cf_clearance=ABC123; done"

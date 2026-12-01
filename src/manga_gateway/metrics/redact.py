@@ -12,7 +12,7 @@ ONE scrub applied at two boundaries:
 Denylist posture (D-03): mask KNOWN secret keys, keep everything else (the full
 forensic URL is the point). Masked keys: ``cf_clearance``, ``apikey``/``api_key``,
 ``x-api-key`` (the gateway's own master credential), ``*token*``, ``*auth*``,
-``authorization``, ``x-csrf-token`` (case-insensitive substring match) plus
+``authorization``, ``x-csrf-token``, ``vrf`` (case-insensitive substring match) plus
 ``Cookie``/``Authorization``/``X-Api-Key`` log-line values.
 
 **Proxy-credential nuance (D-04 — INTENTIONAL, scoped relaxation of CLAUDE.md's
@@ -41,6 +41,10 @@ _SECRET_KEYS = {
     "auth",
     "authorization",
     "x-csrf-token",
+    # PR #384 review: the per-request signature a signed API URL carries in its query
+    # (MangaFire ``/api/v2``'s ``vrf``). The signed URL is now what reaches the
+    # collector, so the token is masked at ingest; the outbound request is untouched.
+    "vrf",
 }
 
 
@@ -119,6 +123,8 @@ _HEADER_RE = re.compile(
     r"((?:authorization|x-api-key|x-csrf-token|cookie)[\"']?\s*[:=]\s*[\"']?)[^\"',}\r\n]+",
     re.IGNORECASE,
 )
+# A signed URL's ``vrf`` signature embedded in a log line / error text (PR #384 review).
+_VRF_RE = re.compile(r"([?&]vrf=)[^&\s\"']+", re.IGNORECASE)
 # Inline proxy creds in a URL embedded in a log line.
 _PROXY_RE = re.compile(r"(https?://)[^:/@\s]+:[^@/\s]+@")
 
@@ -129,5 +135,6 @@ def redact_text(line: str) -> str:
     """
     line = _CF_RE.sub(r"\1***", line)
     line = _HEADER_RE.sub(r"\1***", line)
+    line = _VRF_RE.sub(r"\1***", line)
     line = _PROXY_RE.sub(r"\1***:***@", line)
     return line
