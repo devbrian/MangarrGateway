@@ -828,6 +828,53 @@ async def test_origin_block_retry_solve_failures_stay_in_one_budget() -> None:
         await solver.aclose()
 
 
+@respx.mock
+async def test_caller_joining_an_old_pin_solve_resolves_on_the_current_pin() -> None:
+    """PR #390 review (261201-39j): request 1's /solve is in flight through P1 when the
+    pin rotates to P2 and request 2 (on P2) joins that solve. Oracle: both requests
+    succeed, /solve ran through [P1, P2] only, and healthy P2 is still the pin and
+    never cooled. Before the fix request 2 replayed the P1 clearance on P2, the
+    surviving challenge rotated P2 away and a third /solve ran."""
+    net = _Net()
+    pool = _net_pool(net, 3)
+    pins = SourcePinnedProxies(pool)
+    p1 = pins.get_or_acquire("mangadot")
+    assert p1 is not None
+    in_flight, release = asyncio.Event(), asyncio.Event()
+
+    async def _slow_first_solve(request: httpx.Request) -> httpx.Response:
+        if not net.solves:
+            in_flight.set()
+            resp = net.solve(request)  # records the P1 solve before blocking
+            await release.wait()
+            return resp
+        return net.solve(request)
+
+    respx.post(f"{_SIDECAR}/solve").mock(side_effect=_slow_first_solve)
+    solver = _net_solver(pins)
+    ctx = _net_ctx(pins, solver)
+    try:
+        async with asyncio.timeout(10), asyncio.TaskGroup() as tg:
+            first = tg.create_task(ctx.get_json("https://mangadot.net/api/x"))
+            await in_flight.wait()
+            p2 = pins.rotate("mangadot", failed=p1, exclude={p1.selection_key})
+            assert p2 is not None
+            second = tg.create_task(ctx.get_json("https://mangadot.net/api/x"))
+            for _ in range(50):  # let request 2 run until it parks
+                await asyncio.sleep(0)
+            # Request 2 was challenged on P2 and is parked on the shared P1 solve.
+            assert net.transports[p2.port].calls == 1
+            assert net.solves == [p1.port] and not second.done()
+            release.set()
+        assert first.result() == second.result() == {"ok": True}
+        assert net.solves == [p1.port, p2.port]
+        assert pins.current("mangadot") is p2
+        assert set(pool._cooldowns) == {p1.selection_key}
+    finally:
+        await pool.aclose()
+        await solver.aclose()
+
+
 class _Raising504Solver:
     async def get_clearance(self, source_key: str) -> object:
         req = httpx.Request("POST", f"{_SIDECAR}/solve")

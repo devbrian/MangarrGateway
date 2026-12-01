@@ -643,6 +643,17 @@ class AndroidSolver:
             clearance, expires_at = await self._coalesced_solve(
                 source_key, defer_if_foreground=defer_if_foreground
             )
+            if not self._pin_matches(source_key):
+                # PR #390 review (261201-39j): single-flight is keyed by source only,
+                # so this caller joined (or outlived) a solve that ran through a pin
+                # the source has since rotated off. That clearance is useless on the
+                # current pin — sending it earns a challenge that cools the healthy
+                # new pin. Solve ONCE more through the current pin (same-pin callers
+                # still coalesce); not a loop — a second mismatch is returned as-is
+                # and heals through the D-35 forced re-solve as before.
+                clearance, expires_at = await self._coalesced_solve(
+                    source_key, defer_if_foreground=defer_if_foreground
+                )
         except _SolveBlocked as blocked:
             # Part 3: a Cloudflare block-page window. A failed RE-solve must not surface
             # as a user-facing search failure while a still-valid clearance is cached —
