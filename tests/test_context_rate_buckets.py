@@ -161,3 +161,32 @@ async def test_download_bucket_call_falls_back_to_primary_when_not_opted_in() ->
     await ctx.post_json_body("https://x/api", body={}, bucket="download")
     assert transport.calls == 1
     assert ctx._limiter.has_capacity() is False
+
+
+# ──────── (e) header-surfacing bytes: opt-in limiter (mangafire-vrf-signer-missing) ──
+
+
+@pytest.mark.asyncio
+async def test_get_bytes_plain_with_headers_limited_drains_the_primary_limiter() -> (
+    None
+):
+    """``limited=True`` gates an encrypted-envelope API call like ``get_json`` does."""
+    transport = _RecordingTransport()
+    ctx = _ctx(rate_limit_per_minute=1, transport=transport)
+    body, headers = await ctx.get_bytes_plain_with_headers(
+        "https://x/api/v2/titles", limited=True
+    )
+    assert transport.calls == 1
+    assert body == b'{"ok":true}'
+    assert headers["content-type"] == "application/json"
+    assert ctx._limiter.has_capacity() is False
+
+
+@pytest.mark.asyncio
+async def test_get_bytes_plain_with_headers_default_stays_unlimited() -> None:
+    """The image-fetch default is unchanged: NOT rate-limited."""
+    transport = _RecordingTransport()
+    ctx = _ctx(rate_limit_per_minute=1, transport=transport)
+    await ctx.get_bytes_plain_with_headers("https://x/img.jpg")
+    assert transport.calls == 1
+    assert ctx._limiter.has_capacity() is True
