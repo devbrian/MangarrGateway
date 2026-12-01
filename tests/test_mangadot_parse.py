@@ -73,7 +73,7 @@ def test_ssrf_accepts_same_origin_chapters_image() -> None:
         "https://mangadot.net/chapters/manga_20277/user_42_ch1_en_abc/001.jpg"
     )
     # All allowed image extensions.
-    for ext in ("webp", "jpg", "jpeg", "png"):
+    for ext in ("webp", "jpg", "jpeg", "png", "avif"):
         assert _is_allowed_image_url(f"https://mangadot.net/chapters/m/c/01.{ext}")
 
 

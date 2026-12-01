@@ -156,8 +156,14 @@ _CHAPTER_ID_SEP = "|"
 # ``^/chapters/`` (RESEARCH §SSRF). The folder/filename shape varies per source
 # (``manga_{id}/chapter_{n}/`` for scraped, ``manga_{id}/user_{uid}_…/`` for user),
 # so only the STABLE invariants are enforced: ``/chapters/`` prefix + image ext.
+# ``avif`` added (debug mangadot-placeholder-pages, stage 2): mangadot now serves some
+# chapters' pages as AVIF at the same same-origin ``/chapters/`` paths (live
+# ``1277654|user``: 45 x ``.../user_0_ch1_en_…/NNN.avif``), and the extension-only pin
+# failed every such job at the allowlist (52 in 30 d). Only the extension set widened —
+# host/scheme/namespace/traversal checks are unchanged. Matches the atsumaru/mangaball
+# (debug avif-image-ssrf-allowlist) and kagane avif-inclusive pins.
 _MANGADOT_IMG_PATH_RE = re.compile(
-    r"^/chapters/[A-Za-z0-9_./-]+\.(webp|jpg|jpeg|png)$",
+    r"^/chapters/[A-Za-z0-9_./-]+\.(webp|jpg|jpeg|png|avif)$",
     re.IGNORECASE,
 )
 
@@ -711,11 +717,11 @@ class MangadotSource(Source):
 
         Delegates to ``ctx.get_bytes`` (mirror mangadex/mangaball): bounded by the
         per-job semaphore, NOT the per-source API limiter (D-31). Mangadot serves
-        plaintext webp/jpg/png same-origin. No Referer/Origin is needed — re-verified
-        live in debug ``mangadot-placeholder-pages`` (bare, reader-Referer,
-        root-Referer, Origin-only and foreign-Referer GETs all return the identical real
-        page). What
-        DOES matter is the User-Agent riding the cf_clearance: a flagged UA gets the
+        plaintext webp/jpg/png/avif same-origin. No Referer/Origin is needed —
+        re-verified live in debug ``mangadot-placeholder-pages`` (bare,
+        reader-Referer, root-Referer, Origin-only and foreign-Referer GETs all return
+        the identical real page). What DOES matter is the User-Agent riding the
+        cf_clearance: a flagged UA gets the
         "Read at https://mangadot.net" placeholder at HTTP 200, which the engine rejects
         via ``placeholder_image_sha256`` / ``reject_uniform_pages`` (class attrs above).
         """
