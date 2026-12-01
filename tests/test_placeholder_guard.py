@@ -22,6 +22,7 @@ from __future__ import annotations
 import hashlib
 import io
 import os
+import re
 from typing import TYPE_CHECKING
 
 import pytest
@@ -95,6 +96,29 @@ def test_guard_defaults_off_on_the_base_source() -> None:
     """Every source that declares nothing keeps the historic behavior."""
     assert Source.placeholder_image_sha256 == frozenset()
     assert Source.reject_uniform_pages is False
+
+
+def test_every_declared_placeholder_digest_is_lowercase_sha256_hex() -> None:
+    """Pre-deploy review hardening: the engine compares ``sha256(..).hexdigest()``
+    (64 lowercase hex chars) by plain set membership, so a declared digest pasted in
+    UPPERCASE, truncated (e.g. the 12-char prefix the failure message shows), or as a
+    bare ``str`` instead of a ``frozenset`` would SILENTLY never match — the guard
+    would look armed and do nothing. Checked across EVERY registered built-in
+    source."""
+    from manga_gateway.framework.registry import SourceRegistry
+    from manga_gateway.sources import register_builtin_sources
+
+    registry = SourceRegistry()
+    register_builtin_sources(registry)
+    hex64 = re.compile(r"[0-9a-f]{64}")
+    for key, cls in registry.items():
+        declared = cls.placeholder_image_sha256
+        assert isinstance(declared, frozenset), f"{key}: must be a frozenset"
+        for digest in declared:
+            assert isinstance(digest, str) and hex64.fullmatch(digest), (
+                f"{key}: placeholder digest {digest!r} is not 64 lowercase hex chars"
+            )
+        assert isinstance(cls.reject_uniform_pages, bool), key
 
 
 # ─────────────────────── part 1: known placeholder digest ───────────────────────
