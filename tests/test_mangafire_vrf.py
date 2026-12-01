@@ -592,12 +592,97 @@ async def test_x_build_drift_marks_runtime_stale_for_next_call() -> None:
     assert ctx.bootstrap_count() == 2
 
 
+class _RotatedBodyCtx(SignedApiCtx):
+    """A rotation the API answers with 200, not 403 (PR #384 review).
+
+    The token check still accepts the PREVIOUS build's signature, but every body is
+    encrypted under the CURRENT key and stamped with the CURRENT ``x-build`` — so a
+    runtime built before :meth:`rotate` gets a 200 it cannot decode.
+    """
+
+    def __init__(self, route: Route | None = None) -> None:
+        super().__init__(route)
+        self.accepted_keys = [self.key]
+        self.garble = False
+
+    def rotate(self, key: str, build: str) -> None:
+        super().rotate(key, build)
+        self.accepted_keys.append(key)
+
+    async def get_bytes_plain_with_headers(
+        self,
+        url: str,
+        *,
+        extra_headers: dict[str, str] | None = None,
+        limited: bool = False,
+    ) -> tuple[bytes, dict[str, str]]:
+        path, params, _ = parse_signed(url, self.key)
+        self.api_calls.append((path, params))
+        if not any(parse_signed(url, k)[2] for k in self.accepted_keys):
+            raise SourceError("source_unavailable", "upstream 403", status=403)
+        body = encrypted_body(self.route(path, params), self.key)
+        if self.garble:
+            body = body[:-1] + bytes([body[-1] ^ 0xFF])
+        return body, {"x-enc": "1", "x-build": self.build}
+
+
+@pytest.mark.asyncio
+async def test_undecodable_200_after_a_rotation_rebuilds_once_and_retries() -> None:
+    """PR #384 review: ``decode()`` raised BEFORE the ``x-build`` comparison and the
+    recovery only covered a 403, so a rotation answered with 200 failed this call AND
+    left the stale runtime in place for every later one."""
+    ctx = _RotatedBodyCtx(lambda path, params: {"data": [], "q": params["keyword"]})
+    src = MangaFireSource()
+    await src._signed_get_json("/titles", {"keyword": "warm"}, ctx)  # type: ignore[arg-type]
+    ctx.rotate("fedcba9876543210fedcba9876543210", "b2")
+
+    body = await src._signed_get_json("/titles", {"keyword": "b"}, ctx)  # type: ignore[arg-type]
+
+    assert body == {"data": [], "q": "b"}
+    assert ctx.bootstrap_count() == 2
+    assert len(ctx.api_calls) == 3  # ok, 200-undecodable (stale), ok (rebuilt)
+    assert src._signer is not None and src._signer.build == "b2"
+    # The fresh runtime is reused — no rebuild per call.
+    await src._signed_get_json("/titles", {"keyword": "c"}, ctx)  # type: ignore[arg-type]
+    assert ctx.bootstrap_count() == 2
+
+
+@pytest.mark.asyncio
+async def test_concurrent_undecodable_200s_rebuild_exactly_once() -> None:
+    ctx = _RotatedBodyCtx()
+    src = MangaFireSource()
+    await src._signed_get_json("/titles", {"keyword": "warm"}, ctx)  # type: ignore[arg-type]
+    ctx.rotate("fedcba9876543210fedcba9876543210", "b2")
+    results = await asyncio.gather(
+        *[
+            src._signed_get_json("/titles", {"keyword": str(i)}, ctx)  # type: ignore[arg-type]
+            for i in range(4)
+        ]
+    )
+    assert results == [{"data": []}] * 4
+    assert ctx.bootstrap_count() == 2  # the identity check kept the fresh runtime
+
+
+@pytest.mark.asyncio
+async def test_always_undecodable_is_decode_reason_after_one_rebuild() -> None:
+    ctx = _RotatedBodyCtx()
+    ctx.garble = True
+    with pytest.raises(VrfSignerError) as ei:
+        await MangaFireSource()._signed_get_json("/titles", {"keyword": "x"}, ctx)  # type: ignore[arg-type]
+    assert ei.value.reason == "decode"
+    assert len(ctx.api_calls) == 2  # rebuild once, retry once — never a loop
+    assert ctx.bootstrap_count() == 2
+
+
 @pytest.mark.asyncio
 async def test_non_object_payload_is_decode_reason() -> None:
     ctx = SignedApiCtx(lambda path, params: [1, 2, 3])
     with pytest.raises(VrfSignerError) as ei:
         await MangaFireSource()._signed_get_json("/titles", {}, ctx)  # type: ignore[arg-type]
     assert ei.value.reason == "decode"
+    # A decodable body of the wrong SHAPE is not a stale runtime: no rebuild, no retry.
+    assert ctx.bootstrap_count() == 1
+    assert len(ctx.api_calls) == 1
 
 
 @pytest.mark.asyncio

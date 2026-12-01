@@ -54,6 +54,7 @@ malicious ``#`` fragment cannot smuggle a path past the regex.
 from __future__ import annotations
 
 import asyncio
+import logging
 import posixpath
 import re
 from collections.abc import Coroutine
@@ -80,6 +81,8 @@ from .mangafire_vrf import (
 if TYPE_CHECKING:
     from ..framework.context import SourceContext
     from ..models.search import SearchRequest
+
+_log = logging.getLogger("manga_gateway")
 
 # ── SSRF allowlist (host-agnostic; copy the mangaball/weebcentral shape, SEC-01) ──
 # The page-image host is NEVER pinned (it varies per content), so the meaningful
@@ -144,8 +147,11 @@ _DEFAULT_LANGUAGE = "en"
 # greater than 200"). A long series has meta.last_page > 1, so the COMPLETE list
 # paginates page=1..last_page.
 _CHAPTER_PAGE_LIMIT = 200
-# Safety bound for the sequential ``has_more`` walk used only when the API omits
-# ``meta.last_page`` (mangafire-vrf-signer-missing) — 100 × 200 = 20k chapters.
+# Runaway guard for BOTH chapter-list walks (the ``last_page`` fan-out and the
+# sequential ``has_more`` walk used when the API omits ``meta.last_page``,
+# mangafire-vrf-signer-missing) — 100 × 200 = 20k rows, far past any real series.
+# Reaching it is reported as an INCOMPLETE list, never as the feed's end (PR #384
+# review).
 _MAX_CHAPTER_PAGES = 100
 # Cap on the signer chunk's transitive static-import graph fetched at (re)build — the
 # live build needs 2 (polyfill + rolldown runtime); the cap bounds a hostile graph.
@@ -348,7 +354,7 @@ class MangaFireSource(Source):
             # no fan-out slot.
             async def _enum_fn() -> Enumeration:
                 async with sem:
-                    rows = await self._chapter_list(hid, lang, ctx)
+                    rows, complete = await self._chapter_list(hid, lang, ctx)
                 return Enumeration(
                     items=rows,
                     chapter_numbers=tuple(
@@ -357,7 +363,10 @@ class MangaFireSource(Source):
                         if isinstance(c, dict)
                         and (d := self._parse_decimal(c.get("number"))) is not None
                     ),
-                    exhausted=True,  # the chapter-list endpoint is the COMPLETE feed
+                    # The chapter-list endpoint is the COMPLETE feed — unless the
+                    # runaway page cap cut it short (PR #384 review): a capped list
+                    # is a partial window, never recorded as the end of the feed.
+                    exhausted=complete,
                     requested_limit=per_candidate_limit,
                 )
 
@@ -688,16 +697,31 @@ class MangaFireSource(Source):
         runtime surfaces as the distinct ``rejected`` reason. An ``x-build`` header that
         differs from the homepage's build marks the runtime stale (the SPA reloads on
         the same signal) so the NEXT call rebuilds.
+
+        PR #384 review: a 200 the runtime cannot DECODE is the same staleness seen from
+        the response side (a rotated build can keep accepting the old token while
+        encrypting under its new key), so it takes the same recovery — rebuild ONCE,
+        retry ONCE. The build comparison runs BEFORE the decode, so a decode error can
+        no longer skip it and leave the stale runtime in place for the next call. A
+        decode failure on the FRESH runtime surfaces as ``decode``.
         """
         signer = await self._get_signer(ctx)
+        undecodable = False
 
         async def _call(s: MangaFireProtection) -> dict[str, Any]:
+            nonlocal undecodable
             url = await asyncio.to_thread(s.sign, path, params)
             body, headers = await ctx.get_bytes_plain_with_headers(url, limited=True)
-            data = await asyncio.to_thread(s.decode, 200, dict(headers.items()), body)
             served_build = headers.get("x-build")
             if s.build and served_build and served_build != s.build:
                 self._drop_signer_if(s)
+            try:
+                data = await asyncio.to_thread(
+                    s.decode, 200, dict(headers.items()), body
+                )
+            except VrfSignerError:
+                undecodable = True
+                raise
             if not isinstance(data, dict):
                 raise VrfSignerError(
                     "decode",
@@ -708,8 +732,10 @@ class MangaFireSource(Source):
         try:
             return await _call(signer)
         except SourceError as exc:
-            if exc.status != 403:
+            if exc.status != 403 and not undecodable:
                 raise
+        # ``stale=signer`` keeps the identity check: a concurrent caller's FRESH
+        # runtime is reused, never dropped (261101-r4c).
         fresh = await self._get_signer(ctx, stale=signer)
         try:
             return await _call(fresh)
@@ -775,7 +801,7 @@ class MangaFireSource(Source):
 
     async def _chapter_list(
         self, hid: str, lang: str, ctx: SourceContext
-    ) -> list[dict[str, Any]]:
+    ) -> tuple[list[dict[str, Any]], bool]:
         """GET the COMPLETE per-title chapter list, paginating past the 200-cap.
 
         ``GET /titles/{id}/chapters?language=&limit=200&page=&with_total=1`` →
@@ -784,7 +810,13 @@ class MangaFireSource(Source):
         rule) the extra pages 2..last_page are fetched concurrently (bounded semaphore)
         and concatenated in page order — which preserves the endpoint's newest-first
         (number desc) ordering. If the API omits ``last_page`` but says ``has_more``,
-        pages are walked sequentially (bounded by ``_MAX_CHAPTER_PAGES``).
+        pages are walked sequentially.
+
+        Returns ``(rows, complete)``. Both walks are bounded by ``_MAX_CHAPTER_PAGES``
+        — a guard against a runaway ``last_page`` / a ``has_more`` that never clears,
+        not a product limit. ``complete`` is ``False`` when that guard, rather than the
+        feed's own end, stopped the walk (PR #384 review): the caller must not record
+        the rows as the whole feed.
         """
         first_items, last_page, has_more = await self._chapters_page(hid, lang, 1, ctx)
         items = list(first_items)
@@ -796,11 +828,12 @@ class MangaFireSource(Source):
                     hid, lang, page, ctx
                 )
                 if not page_items:
+                    has_more = False  # an empty page IS the end of the feed
                     break
                 items.extend(page_items)
-            return items
+            return items, self._feed_complete(hid, capped=has_more)
         if last_page <= 1:
-            return items
+            return items, True
         sem = asyncio.Semaphore(_CHAPTERS_FANOUT_CONCURRENCY)
 
         async def _page(page: int) -> list[dict[str, Any]]:
@@ -812,7 +845,19 @@ class MangaFireSource(Source):
         rest = await asyncio.gather(*[_page(p) for p in range(2, last + 1)])
         for page_items in rest:
             items.extend(page_items)
-        return items
+        return items, self._feed_complete(hid, capped=last_page > _MAX_CHAPTER_PAGES)
+
+    @staticmethod
+    def _feed_complete(hid: str, *, capped: bool) -> bool:
+        """``not capped``, logging the (never yet observed) runaway-cap stop."""
+        if capped:
+            _log.warning(
+                "mangafire chapter feed for %s stopped at the %d-page safety cap; "
+                "the list is INCOMPLETE and is not recorded as exhausted",
+                hid,
+                _MAX_CHAPTER_PAGES,
+            )
+        return not capped
 
     async def _chapters_page(
         self, hid: str, lang: str, page: int, ctx: SourceContext
