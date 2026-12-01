@@ -58,7 +58,14 @@ class ScriptedWs:
         bodies: dict[str, bytes],
         ready: list[bool],
         fail_method: str | None = None,
+        redirects: dict[str, str] | None = None,
+        response_urls: bool = True,
     ) -> None:
+        # ``redirects``: requested URL → the URL its load was 302'd to (the hop keeps
+        # its requestId, like the real Network domain). ``response_urls=False`` drops
+        # ``response.url`` so only the ``redirectResponse`` signal is present.
+        self.redirects = redirects or {}
+        self.response_urls = response_urls
         self.statuses = statuses
         self.bodies = bodies
         self.ready = ready  # successive answers to the ready predicate (last repeats)
@@ -104,13 +111,25 @@ class ScriptedWs:
                         "params": {"requestId": rid},
                     }
                 )
+                served = self.redirects.get(url, url)
+                if served != url:
+                    self._push(
+                        {
+                            "method": "Network.requestWillBeSent",
+                            "params": {
+                                "requestId": rid,
+                                "request": {"url": served},
+                                "redirectResponse": {"status": 302, "url": url},
+                            },
+                        }
+                    )
+                response: dict[str, Any] = {"status": self.statuses[url]}
+                if self.response_urls:
+                    response["url"] = served
                 self._push(
                     {
                         "method": "Network.responseReceived",
-                        "params": {
-                            "requestId": rid,
-                            "response": {"status": self.statuses[url]},
-                        },
+                        "params": {"requestId": rid, "response": response},
                     }
                 )
             result = {"result": {"value": [True] * len(batch)}}
@@ -181,6 +200,32 @@ def test_already_on_page_batches_and_maps_results_in_order(
     assert _methods(ws).count("Network.getResponseBody") == 3
     assert ws.closed
     assert device.removed_forwards == [9222]
+
+
+@pytest.mark.parametrize("response_urls", [True, False])
+def test_redirected_load_never_returns_the_redirect_targets_bytes(
+    monkeypatch: pytest.MonkeyPatch, response_urls: bool
+) -> None:
+    """PR #384 review: the gateway SSRF-allowlists the URL it ASKS for, but an
+    ``<img>`` load follows redirects and the hop keeps its requestId — so the final
+    200 body (whatever host served it) was returned under the allowlisted URL. A
+    redirected load is an error entry; its body is never read."""
+    urls = [_url(0), _url(1)]
+    ws = ScriptedWs(
+        statuses=dict.fromkeys(urls, 200),
+        bodies={urls[0]: b"real page", urls[1]: b"OFF-ALLOWLIST BYTES"},
+        ready=[True],
+        redirects={urls[1]: "https://elsewhere.example/x.webp"},
+        response_urls=response_urls,
+    )
+
+    results = _pipeline(monkeypatch, FakeDevice(), ws).fetch_images(
+        _PAGE, "mangaball.com", urls
+    )
+
+    assert base64.b64decode(results[0]["body_b64"]) == b"real page"
+    assert results[1] == {"url": urls[1], "status": None, "error": "redirected"}
+    assert _methods(ws).count("Network.getResponseBody") == 1  # never the redirect's
 
 
 @pytest.mark.parametrize("cors", [False, True])

@@ -1115,16 +1115,30 @@ class AndroidSolvePipeline:
         )
         request_ids: dict[str, str] = {}
         statuses: dict[str, int] = {}
+        # PR #384 review: an ``<img>`` load FOLLOWS redirects, and a redirect hop keeps
+        # its requestId — so the final response (status + body) of a redirected load
+        # would be attributed to the URL the gateway SSRF-allowlisted, whatever host
+        # actually served it. Track both redirect signals per requestId: a
+        # ``requestWillBeSent`` carrying ``redirectResponse``, and a final response URL
+        # that is not the requested one.
+        redirected: set[str] = set()
+        final_urls: dict[str, str] = {}
         for event in events:
             params = event.get("params") or {}
             if event.get("method") == "Network.requestWillBeSent":
+                if params.get("redirectResponse") is not None:
+                    redirected.add(str(params.get("requestId")))
                 url = (params.get("request") or {}).get("url")
                 if isinstance(url, str):
                     request_ids.setdefault(url, str(params.get("requestId")))
             elif event.get("method") == "Network.responseReceived":
-                status = (params.get("response") or {}).get("status")
+                response = params.get("response") or {}
+                status = response.get("status")
                 if isinstance(status, int):
                     statuses[str(params.get("requestId"))] = status
+                final_url = response.get("url")
+                if isinstance(final_url, str) and final_url:
+                    final_urls[str(params.get("requestId"))] = final_url
         out: list[dict[str, Any]] = []
         for url in batch:
             rid = request_ids.get(url)
@@ -1132,6 +1146,11 @@ class AndroidSolvePipeline:
                 out.append(
                     {"url": url, "status": None, "error": "no network request observed"}
                 )
+                continue
+            if rid in redirected or final_urls.get(rid, url) != url:
+                # Same posture as the gateway's httpx leg (redirects are never
+                # followed): the bytes of a redirected load are NOT returned.
+                out.append({"url": url, "status": None, "error": "redirected"})
                 continue
             status = statuses.get(rid)
             if status != 200:
