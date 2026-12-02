@@ -37,8 +37,8 @@ from tests.test_mangaball_search import (
     _title,
 )
 
-_SEARCH_ADVANCED = "https://mangaball.com/api/v1/title/search-advanced"
-_CHAPTER_LISTING = "https://mangaball.com/api/v1/chapter/chapter-listing-by-title-id"
+_SEARCH_ADVANCED = "https://mangaball.net/api/v1/title/search-advanced"
+_CHAPTER_LISTING = "https://mangaball.net/api/v1/chapter/chapter-listing-by-title-id"
 _TITLE_ID = "0123456789abcdef01234567"  # 24-hex (guid contract)
 
 

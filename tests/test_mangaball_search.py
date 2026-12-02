@@ -31,8 +31,8 @@ from manga_gateway.sources.mangaball import MangaBallSource
 # guid contract (D-08): mangaball:{24-hex title}:ch-{float}:{lang}:{24-hex row}
 _GUID_RE = re.compile(r"^mangaball:[0-9a-f]{24}:ch-[\d.]+:[a-z-]{2,}:[0-9a-f]{24}$")
 
-_SEARCH_ADVANCED = "https://mangaball.com/api/v1/title/search-advanced"
-_CHAPTER_LISTING = "https://mangaball.com/api/v1/chapter/chapter-listing-by-title-id"
+_SEARCH_ADVANCED = "https://mangaball.net/api/v1/title/search-advanced"
+_CHAPTER_LISTING = "https://mangaball.net/api/v1/chapter/chapter-listing-by-title-id"
 
 
 class _FakeCtxForSearch:
@@ -156,7 +156,7 @@ def _title(
         "alternateName": (
             ["ワンピース", "OP"] if alternate_name is None else alternate_name
         ),
-        "image": "https://mangaball.com/covers/x.jpg",
+        "image": "https://mangaball.net/covers/x.jpg",
         "status": "ongoing",
         "updated_at": "2026-06-01T23:33:42",
         "recent_chapters": recent_chapters or [],

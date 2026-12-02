@@ -59,7 +59,14 @@ _DEFAULT_ADB_TARGET = "redroid:5555"
 # host is rejected before any device action (SSRF guard, T-10-09). mangaball.com
 # joined 2026-06-15 (#243) after its managed-challenge escalation proved unclearable
 # by desktop Chromium from our Linux fingerprint (CI + deploy both timed out).
-_DEFAULT_ALLOWED_HOSTS: tuple[str, ...] = ("mangadot.net", "kagane.to", "mangaball.com")
+# 261202-m2f: the source moved to mangaball.net; mangaball.com stays so the sidecar and
+# the gateway deploy in either order and a gateway rollback still works.
+_DEFAULT_ALLOWED_HOSTS: tuple[str, ...] = (
+    "mangadot.net",
+    "kagane.to",
+    "mangaball.com",
+    "mangaball.net",
+)
 _DEFAULT_TIMEOUT_S = 120.0
 # Debug ``kagane-search-timeout`` part 1: 13s = just above the 11.2s max successful
 # solve and below the 21s fastest in-window failure (the empirical gap), so it aborts

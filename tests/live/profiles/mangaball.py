@@ -72,7 +72,7 @@ confirms / tunes:
   download wall-clock; bump if a cold CF re-solve mid-download pushes past 180s.
 * **Referer on the CDN image GET (A5) — RESOLVED** (261003-mangaball-api-v2): the
   CDN hotlink-blocks a bare GET, so ``MangaBallSource.fetch_image`` sends
-  ``Referer: https://mangaball.com/``. Known limit: the
+  ``Referer: https://mangaball.net/``. Known limit: the
   ``*.poke-black-and-white.net`` zone still CF-challenges non-browser fetches.
 * **rate_limit_per_minute / search + recent shapes (A2/A3)** — confirm the
   form-POST ``search-advanced`` + ``getRecentlyUpdatedChapter`` envelopes and the

@@ -2491,12 +2491,12 @@ def test_concurrent_different_targets_do_not_503_each_other() -> None:
 # ── /fetch-images (261003-mangaball-webview-images, Refs #378) ───────────────
 
 _MB_KEY = "s3cret-solver-key"
-_MB_HOSTS = frozenset({"mangaball.com"})
+_MB_HOSTS = frozenset({"mangaball.net"})
 
 
 def _fetch_body(**over: object) -> bytes:
     body: dict[str, object] = {
-        "challenge_url": "https://mangaball.com/robots.txt",
+        "challenge_url": "https://mangaball.net/robots.txt",
         "urls": ["https://a.poke-black-and-white.net/storage/1.webp"],
     }
     body.update(over)
@@ -2553,8 +2553,8 @@ def test_fetch_images_success_passes_results_through() -> None:
     assert payload == {"results": pipeline.fetch_results}
     assert pipeline.fetch_calls == [
         (
-            "https://mangaball.com/robots.txt",
-            "mangaball.com",
+            "https://mangaball.net/robots.txt",
+            "mangaball.net",
             ["https://a.poke-black-and-white.net/storage/1.webp"],
         )
     ]

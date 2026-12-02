@@ -10,7 +10,7 @@ and the count is guarded against the chapter's expected pages when known.
 * A non-allowlisted entry → SourceError, never fetched.
 * A pages≠count mismatch → SourceError (integrity guard).
 * Empty pages / missing ``data`` / missing ``chapter`` → SourceError.
-* ``fetch_image`` sends ``Referer: https://mangaball.com/`` (the CDN hotlink-blocks
+* ``fetch_image`` sends ``Referer: https://mangaball.net/`` (the CDN hotlink-blocks
   a bare GET).
 
 No network: a fake ``SourceContext`` serves the chapter-detail JSON via get_json.
@@ -28,7 +28,7 @@ from manga_gateway.handles.store import HandleStore
 from manga_gateway.sources import mangaball
 from manga_gateway.sources.mangaball import MangaBallSource, _is_allowed_image_url
 
-_CHAPTER_DETAIL = "https://mangaball.com/api/v1/chapter-detail"
+_CHAPTER_DETAIL = "https://mangaball.net/api/v1/chapter-detail"
 
 # The two exact live v2 CDN URL shapes (verified 2026-10-03).
 _LIVE_POKE_URL = (
@@ -134,7 +134,7 @@ def test_is_allowed_image_url_rejects_off_shape_path() -> None:
     # Wrong path prefix (not /storage/...).
     assert not _is_allowed_image_url("https://evil.example.net/etc/passwd")
     # The site logo lives under /public/, not /storage/ — rejected by the namespace.
-    assert not _is_allowed_image_url("https://mangaball.com/public/frontend/logo.svg")
+    assert not _is_allowed_image_url("https://mangaball.net/public/frontend/logo.svg")
     # Covers live under /covers/, not /storage/ — rejected by the namespace.
     assert not _is_allowed_image_url(
         "https://bulbasaur.poke-black-and-white.net/covers/t/cover_1.webp"
@@ -143,7 +143,7 @@ def test_is_allowed_image_url_rejects_off_shape_path() -> None:
     # (an HTML/JSON exfil target must never be fetched as a "page image").
     assert not _is_allowed_image_url("https://cdn.example.net/storage/t/chapter.html")
     assert not _is_allowed_image_url("https://cdn.example.net/storage/t/data.json")
-    assert not _is_allowed_image_url("https://mangaball.com/storage/x/logo.svg")
+    assert not _is_allowed_image_url("https://mangaball.net/storage/x/logo.svg")
 
 
 def test_is_allowed_image_url_rejects_empty_host() -> None:
@@ -197,7 +197,7 @@ async def test_fetch_manifest_returns_pages_in_order() -> None:
     # Hosts come from the response and differ from base_url (no reconstruction).
     for url in urls:
         assert host in url
-        assert "mangaball.com" not in url
+        assert "mangaball.net" not in url
     # Exactly one chapter-detail GET with the row id as a query param.
     assert ctx.get_calls == [(_CHAPTER_DETAIL, {"chapter_id": row_id})]
 
@@ -292,7 +292,7 @@ async def test_fetch_image_sends_mangaball_referer() -> None:
     assert data == b"JPEGDATA"
     # 261201-ej5: the httpx leg rides the source's short-window image bucket.
     assert ctx.fetched == [
-        (_LIVE_RED_BLUE_URL, {"Referer": "https://mangaball.com/"}, "image")
+        (_LIVE_RED_BLUE_URL, {"Referer": "https://mangaball.net/"}, "image")
     ]
 
 
@@ -308,7 +308,7 @@ def test_image_rate_limit_is_8_per_second_and_caps_is_unchanged() -> None:
 
 _ZONE1 = "bulbasaur.poke-black-and-white.net"
 _ZONE2 = "chikorita.red-and-blue.net"
-_WEBVIEW_PAGE = "https://mangaball.com/robots.txt"
+_WEBVIEW_PAGE = "https://mangaball.net/robots.txt"
 
 
 @pytest.fixture(autouse=True)
@@ -400,7 +400,7 @@ async def test_zone2_chapter_makes_no_solver_call_and_uses_referer() -> None:
     assert await src.fetch_manifest("a" * 24, ctx) == urls  # type: ignore[arg-type]
     assert await src.fetch_image(urls[0], ctx) == b"HTTPX"  # type: ignore[arg-type]
     assert solver.calls == []
-    assert ctx.fetched == [(urls[0], {"Referer": "https://mangaball.com/"}, "image")]
+    assert ctx.fetched == [(urls[0], {"Referer": "https://mangaball.net/"}, "image")]
 
 
 @pytest.mark.asyncio
