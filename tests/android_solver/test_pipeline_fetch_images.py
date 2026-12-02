@@ -17,7 +17,7 @@ from android_solver.service import AndroidSolvePipeline, SolveError
 
 from android_solver import service
 
-_PAGE = "https://mangaball.com/robots.txt"
+_PAGE = "https://mangaball.net/robots.txt"
 
 
 class FakeClock:
@@ -178,7 +178,7 @@ def test_already_on_page_batches_and_maps_results_in_order(
     device = FakeDevice()
 
     results = _pipeline(monkeypatch, device, ws).fetch_images(
-        _PAGE, "mangaball.com", urls
+        _PAGE, "mangaball.net", urls
     )
 
     assert "Page.navigate" not in _methods(ws)
@@ -220,7 +220,7 @@ def test_redirected_load_never_returns_the_redirect_targets_bytes(
     )
 
     results = _pipeline(monkeypatch, FakeDevice(), ws).fetch_images(
-        _PAGE, "mangaball.com", urls
+        _PAGE, "mangaball.net", urls
     )
 
     assert base64.b64decode(results[0]["body_b64"]) == b"real page"
@@ -244,7 +244,7 @@ def test_cors_flag_sets_cross_origin_on_every_batch_image(
         ready=[True],
     )
     results = _pipeline(monkeypatch, FakeDevice(), ws).fetch_images(
-        _PAGE, "mangaball.com", urls, cors=cors
+        _PAGE, "mangaball.net", urls, cors=cors
     )
     batches = [
         p["expression"]
@@ -260,7 +260,7 @@ def test_navigates_once_then_polls_ready(monkeypatch: pytest.MonkeyPatch) -> Non
     url = _url(1)
     ws = ScriptedWs(statuses={url: 200}, bodies={url: b"x"}, ready=[False, False, True])
     results = _pipeline(monkeypatch, FakeDevice(), ws).fetch_images(
-        _PAGE, "mangaball.com", [url]
+        _PAGE, "mangaball.net", [url]
     )
     navs = [p for m, p in ws.sent if m == "Page.navigate"]
     assert navs == [{"url": _PAGE}]
@@ -272,7 +272,7 @@ def test_page_never_ready_raises(monkeypatch: pytest.MonkeyPatch) -> None:
     device = FakeDevice()
     with pytest.raises(SolveError):
         _pipeline(monkeypatch, device, ws).fetch_images(
-            _PAGE, "mangaball.com", [_url(1)]
+            _PAGE, "mangaball.net", [_url(1)]
         )
     assert ws.closed
     assert device.removed_forwards == [9222]
@@ -283,7 +283,7 @@ def test_cdp_failure_still_tears_down(monkeypatch: pytest.MonkeyPatch) -> None:
     device = FakeDevice()
     with pytest.raises(OSError):
         _pipeline(monkeypatch, device, ws).fetch_images(
-            _PAGE, "mangaball.com", [_url(1)]
+            _PAGE, "mangaball.net", [_url(1)]
         )
     assert ws.closed
     assert device.removed_forwards == [9222]

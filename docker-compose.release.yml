@@ -150,8 +150,9 @@ services:
       # The redroid adb target on the docker-internal network (service name:5555).
       SOLVER_ADB_TARGET: "redroid:5555"
       # SSRF allowlist — the only challenge hosts the sidecar will drive a device
-      # against (the strict-Turnstile sources). Anything else → 422.
-      SOLVER_ALLOWED_HOSTS: "mangadot.net,kagane.moe,mangaball.com,comix.to"
+      # against (the strict-Turnstile sources). Anything else → 422. mangaball.com is
+      # kept beside mangaball.net (261202-m2f) so a gateway rollback still works.
+      SOLVER_ALLOWED_HOSTS: "mangadot.net,kagane.moe,mangaball.com,mangaball.net,comix.to"
       # Per-solve wall-clock cap (an Android WebView solve is slower than desktop).
       SOLVER_SOLVE_TIMEOUT_S: "120"
     restart: unless-stopped

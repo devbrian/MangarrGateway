@@ -669,11 +669,11 @@ def _image_router() -> tuple[
 async def test_fetch_images_routes_to_source_lane_not_eval_backend() -> None:
     router, patchright, mangaball_lane, page_holder = _image_router()
     out = await router.fetch_images_in_webview(
-        "mangaball", "https://mangaball.com/robots.txt", ["https://x/1.webp"]
+        "mangaball", "https://mangaball.net/robots.txt", ["https://x/1.webp"]
     )
     assert out == [b"img"]
     assert mangaball_lane.calls == [
-        ("mangaball", "https://mangaball.com/robots.txt", ["https://x/1.webp"])
+        ("mangaball", "https://mangaball.net/robots.txt", ["https://x/1.webp"])
     ]
     assert page_holder.calls == []  # comix's warm WebView is never navigated away
     assert patchright.calls == []

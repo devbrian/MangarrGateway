@@ -26,6 +26,12 @@ def test_proxy_knob_defaults_present_when_env_unset() -> None:
     assert cfg.proxy_solve_timeout_s > cfg.solve_timeout_s
 
 
+def test_default_allowlist_accepts_both_mangaball_hosts() -> None:
+    # 261202-m2f: the source moved to mangaball.net; .com stays for rollback.
+    cfg = SidecarConfig.from_env(_MINIMAL)
+    assert {"mangaball.net", "mangaball.com"} <= cfg.allowed_hosts
+
+
 def test_proxy_knobs_override_from_env() -> None:
     cfg = SidecarConfig.from_env(
         {

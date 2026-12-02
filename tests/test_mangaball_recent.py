@@ -75,7 +75,7 @@ async def test_recent_posts_search_with_recently_updated_type() -> None:
 
     assert len(ctx.calls) == 1
     url, body = ctx.calls[0]
-    assert url == "https://mangaball.com/api/v1/title/search"
+    assert url == "https://mangaball.net/api/v1/title/search"
     assert body["search_type"] == "getRecentlyUpdatedChapter"
     assert body["page"] == 1
 

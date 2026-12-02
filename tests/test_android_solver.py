@@ -2608,7 +2608,7 @@ async def test_eval_emits_lane(monkeypatch: pytest.MonkeyPatch) -> None:
 
 # ── fetch_images_in_webview (261003-mangaball-webview-images, Refs #378) ──────
 
-_MB_PAGE = "https://mangaball.com/robots.txt"
+_MB_PAGE = "https://mangaball.net/robots.txt"
 _MB_URLS = [
     "https://a.poke-black-and-white.net/storage/1.webp",
     "https://a.poke-black-and-white.net/storage/2.webp",

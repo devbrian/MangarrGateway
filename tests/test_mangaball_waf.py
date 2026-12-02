@@ -1,6 +1,6 @@
 """MangaBall WAF-block detection + sanitize-and-retry tests (260620-5yq).
 
-mangaball.com sits behind a WAF that returns HTTP 403 with body
+mangaball.net sits behind a WAF that returns HTTP 403 with body
 ``{"error":"Malicious payload detected", ... "code":403}`` for ANY search POST whose
 ``keyword`` contains the literal word "System" (a SQL-injection false positive).
 This module covers the two layers of the fix:
@@ -31,7 +31,7 @@ import pytest
 
 from manga_gateway.framework.context import SourceContext, is_waf_block
 
-_API_URL = "https://mangaball.com/api/v1/title/search-advanced"
+_API_URL = "https://mangaball.net/api/v1/title/search-advanced"
 
 
 def _waf_403(req: httpx.Request | None = None) -> httpx.Response:

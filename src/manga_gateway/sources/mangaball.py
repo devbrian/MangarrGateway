@@ -1,6 +1,6 @@
-"""MangaBall source — a clean JSON-REST source over mangaball.com's v2 API (SRC-01).
+"""MangaBall source — a clean JSON-REST source over mangaball.net's v2 API (SRC-01).
 
-MangaBall (``https://mangaball.com``) is a **MangaDex-class** source: a FastAPI
+MangaBall (``https://mangaball.net``) is a **MangaDex-class** source: a FastAPI
 JSON backend (rewritten 2026-10, ``261003-mangaball-api-v2``) with no response
 encryption and plain-CDN images. This module adds **ZERO networking glue**: every
 outbound call is a ``ctx.*`` helper (SRC-01/SRC-02).
@@ -17,7 +17,7 @@ Challenged image zone (261003-mangaball-webview-images, Refs #378): the
 ``*.poke-black-and-white.net`` CDN zone serves a Cloudflare managed challenge to every
 httpx egress the gateway has and hard-blocks top-level navigation, so no clearance can
 be minted for it. Its pages are instead loaded as SUBRESOURCES of
-``mangaball.com/robots.txt`` inside the redroid WebView via the sidecar
+``mangaball.net/robots.txt`` inside the redroid WebView via the sidecar
 ``/fetch-images`` — one batch per chapter in ``fetch_manifest``, stashed for
 ``fetch_image``. ``*.red-and-blue.net`` serves plaintext and stays on httpx (+ the
 Referer below).
@@ -28,9 +28,11 @@ gateway client already retries.
 
 ENDPOINT MAP (v2, verified live 2026-10-03, ``261003-mangaball-api-v2``):
 
-* base: ``https://mangaball.com`` — the transport does NOT follow redirects and the
+* base: ``https://mangaball.net`` — the transport does NOT follow redirects and the
   host 308s trailing-slash paths, so every path below is slash-free
-  (``261003-mangaball-dotcom``).
+  (``261003-mangaball-dotcom``). 261202-m2f: the site moved back — since 2026-12-02
+  every ``mangaball.com`` path 301s to the same path on ``mangaball.net``; every
+  endpoint below was re-verified on ``.net`` with an unchanged shape.
 * search: ``POST /api/v1/title/search-advanced`` (form; query key ``keyword``,
   ``limit`` ≤ 50) → ``{data:[title], pagination}``. Title-only; ``alternateName`` is
   a list of plain strings.
@@ -45,7 +47,7 @@ ENDPOINT MAP (v2, verified live 2026-10-03, ``261003-mangaball-api-v2``):
   (absolute CDN URLs in order; the host varies per content and is NEVER
   reconstructed — CLAUDE.md SSRF).
 * image: ``*.red-and-blue.net`` → ``GET`` of each CDN URL with
-  ``Referer: https://mangaball.com/`` (a bare GET 403s);
+  ``Referer: https://mangaball.net/`` (a bare GET 403s);
   ``*.poke-black-and-white.net`` → the WebView ``/fetch-images`` batch (above).
 
 guid (D-08): ``mangaball:{title_id}:ch-{number}:{lang}:{row_id}`` — the language +
@@ -99,7 +101,7 @@ _SEARCH_DEFAULT_FILTERS: dict[str, Any] = {
     "filters[userSettingsEnabled]": "false",
 }
 
-# WAF trigger-word denylist (260620-5yq). mangaball.com's WAF 403s ANY search POST
+# WAF trigger-word denylist (260620-5yq). mangaball.net's WAF 403s ANY search POST
 # whose ``keyword`` contains a SQL-injection-flavoured token with the
 # ``Malicious payload detected`` body; the framework turns that into a catchable
 # ``waf_blocked`` SourceError (context.is_waf_block). Only ``"system"`` is
@@ -222,7 +224,7 @@ _MANGABALL_INTERNAL_HOST_SUFFIXES = (".internal", ".local", ".localhost")
 
 # 261003-mangaball-api-v2: the CDN hotlink-blocks a bare image GET (403); the reader's
 # Referer is required. Mirrors comix's ``_IMAGE_FETCH_HEADERS``.
-_IMAGE_FETCH_HEADERS = {"Referer": "https://mangaball.com/"}
+_IMAGE_FETCH_HEADERS = {"Referer": "https://mangaball.net/"}
 
 # 261003-mangaball-webview-images (Refs #378): CDN zones CF-challenged for every httpx
 # egress → fetched as WebView subresources. The leading dot = a true subdomain match.
@@ -231,7 +233,7 @@ _IMAGE_FETCH_HEADERS = {"Referer": "https://mangaball.com/"}
 _WEBVIEW_IMAGE_HOST_SUFFIXES = (".poke-black-and-white.net",)
 # A 273-byte text document; the heavy Next.js pages replace the WebView target and
 # drop the CDP socket.
-_WEBVIEW_PAGE_URL = "https://mangaball.com/robots.txt"
+_WEBVIEW_PAGE_URL = "https://mangaball.net/robots.txt"
 # Page bytes fetched in the per-chapter batch, popped by ``fetch_image``.
 # ponytail: bounded by entry count, not bytes; a byte-bounded cache if memory matters.
 _webview_image_stash: TTLCache[str, bytes] = TTLCache(maxsize=512, ttl=900)
@@ -341,7 +343,7 @@ def _is_allowed_image_url(url: str) -> bool:
 
 
 class MangaBallSource(Source):
-    """MangaBall (mangaball.com) — v2 JSON API, on-demand android CF clearance.
+    """MangaBall (mangaball.net) — v2 JSON API, on-demand android CF clearance.
 
     A MangaDex-class clean-JSON source (261003-mangaball-api-v2): no session prep,
     clearance via the shared android-solver seam only when a response is an actual
@@ -350,7 +352,9 @@ class MangaBallSource(Source):
 
     key = "mangaball"
     name = "MangaBall"
-    base_url = "https://mangaball.com"
+    # 261202-m2f: ``.com`` now 301s to ``.net`` (2026-12-02) and the transport does
+    # not follow redirects — the domain is the only change (API shapes re-verified).
+    base_url = "https://mangaball.net"
     # Title-search only — MangaBall has no external metadata-id namespace (SRCH-07).
     id_types: list[str] = []
     # ALL_LANGUAGES recon set (14 langs; chapter-listing-by-title-id §3).
@@ -402,8 +406,8 @@ class MangaBallSource(Source):
     # Host the shared CloudflareSolver solves the managed challenge against (#88
     # per-domain challenge URL), mirroring comix's "https://comix.to/". Required for a
     # cloudflare source — without it the solver falls back to the framework placeholder
-    # host and never earns clearance for mangaball.com.
-    cloudflare_challenge_url = "https://mangaball.com/"
+    # host and never earns clearance for mangaball.net.
+    cloudflare_challenge_url = "https://mangaball.net/"
     # #243: route clearance to the Android-WebView solver, NOT desktop Patchright.
     # The managed challenge is the same strict Turnstile desktop Chromium cannot clear
     # from our Linux fingerprint (both nightly + deploy timed out at 60s, like
@@ -458,7 +462,7 @@ class MangaBallSource(Source):
 
             # 260620-5yq: single sanitize-and-retry on a WAF false-positive 403. The
             # framework mints a distinct ``waf_blocked`` code (context.is_waf_block) for
-            # mangaball.com's "Malicious payload" block — a SQL-injection false positive
+            # mangaball.net's "Malicious payload" block — a SQL-injection false positive
             # on common tokens like "System". The SOURCE fully ABSORBS that signal
             # (returns releases or []), so it NEVER reaches fanout and fanout stays
             # unchanged. Any OTHER SourceError re-raises (still a real failure →
@@ -862,7 +866,7 @@ class MangaBallSource(Source):
         """Fetch one page image's raw bytes via the shared session (PKG-02).
 
         261003-mangaball-api-v2: the CDN hotlink-blocks a bare GET (403), so the
-        reader's ``Referer: https://mangaball.com/`` is required —
+        reader's ``Referer: https://mangaball.net/`` is required —
         ``get_bytes_plain_with_headers`` carries it (comix precedent). No decrypt;
         the response headers are discarded. Bounded by the per-job semaphore and
         the source's image bucket (both zones) — 8/s shared by all jobs,

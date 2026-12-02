@@ -303,8 +303,10 @@ services:
       # SSRF allowlist — the only challenge hosts the sidecar will drive a device
       # against (the strict-Turnstile sources). Anything else → 422. mangaball.com
       # joined 2026-06-15 (#243): its managed challenge is unclearable by desktop
-      # Chromium from our Linux fingerprint, same as mangadot/kagane.
-      SOLVER_ALLOWED_HOSTS: "mangadot.net,kagane.moe,mangaball.com,comix.to"
+      # Chromium from our Linux fingerprint, same as mangadot/kagane. 261202-m2f: the
+      # source moved to mangaball.net; mangaball.com stays so the sidecar and gateway
+      # deploy in either order and a gateway rollback still works.
+      SOLVER_ALLOWED_HOSTS: "mangadot.net,kagane.moe,mangaball.com,mangaball.net,comix.to"
       # Per-solve wall-clock cap (an Android WebView solve is slower than desktop).
       SOLVER_SOLVE_TIMEOUT_S: "120"
     restart: unless-stopped
